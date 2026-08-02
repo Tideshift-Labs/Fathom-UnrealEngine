@@ -74,14 +74,52 @@ Only skinned assets register a PreGC finish-all hook. `StaticMeshCompiler.cpp` a
 - Progress is a status-bar progress notification. `NotificationManager.h` states the rule
   directly: "These notifications should be used for background work not blocking work.
   Use SlowTask for blocking work." A tick-driven audit is background work.
-- `IsAssetCompilationBusy` / `ShouldYieldToAssetCompilation` yield while
-  `GetNumRemainingAssets() > 0`. This is kept separate from `WaitForEditorIdle` on purpose:
-  compiling is not a safety hazard, so it must not burn or be short-circuited by the
-  hard-safety give-up budget, and it is never permanently bypassed.
+- `ShouldYieldToAssetCompilation` backs off when `GetNumRemainingAssets()` exceeds
+  `CompileBacklogThreshold`, resuming at `CompileResumeThreshold`. Kept separate from
+  `WaitForEditorIdle` on purpose: compiling is not a safety hazard, so it must not burn or
+  be short-circuited by the hard-safety give-up budget, and it is never permanently
+  bypassed. See the threshold section below for why it is not simply `> 0`.
 - GC is count- and time-gated (`MinSecondsBetweenGC`) and drains via `ProcessAsyncTasks()`
   first. The count alone was fine when the bulk loop held the game thread; at one entry per
   three ticks it would otherwise full-GC every few seconds while the user is working.
 - Background writes are capped at `MaxInFlightWrites`.
+
+## Why the compile gate is a threshold, not "any compilation at all"
+
+The first version of the gate yielded while `GetNumRemainingAssets() > 0`. That is wrong,
+and it fails in two visible ways.
+
+Every asset the audit loads queues a little compilation of its own. Waiting for a fully
+empty queue therefore serialises load against compile end to end: load one asset, wait for
+its textures and meshes to build, load the next. There is no overlap left, and a large
+project goes from minutes to hours.
+
+It also spams the status bar drawer with dozens of completed "Preparing Textures (0)" rows.
+Each compiling manager owns an `FAsyncCompilationNotification`, and on reaching zero jobs
+it marks the notification complete and then drops the handle:
+
+```cpp
+// AsyncCompilationHelpers.cpp, FAsyncCompilationNotification::Update
+if (NumJobs == 0)
+{
+    if (NotificationHandle.IsValid())
+    {
+        FSlateNotificationManager::Get().UpdateProgressNotification(NotificationHandle, StartNumJobs, StartNumJobs, GetProgressMessage());
+    }
+    StartNumJobs = 0;
+    NotificationHandle = FProgressNotificationHandle();   // dropped, never cancelled
+}
+```
+
+`SStatusBar` only removes a row in `CancelProgressNotification`; `UpdateProgressStatus`
+never prunes completed entries. So every 0 -> N -> 0 cycle leaks a permanent completed row
+for the rest of the session. Yielding at `> 0` drives one such cycle per audited asset, per
+compiling manager.
+
+The gate exists to stay out of the way of a genuine compile storm, typically at editor
+startup, not to police the trickle the audit itself generates. Hence a high mark to start
+yielding and a lower mark to resume, so the audit stays overlapped with compilation and the
+count of cycles stays in the handful.
 
 ## Rejected alternatives
 

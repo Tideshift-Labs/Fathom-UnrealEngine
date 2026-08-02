@@ -979,36 +979,30 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	}
 }
 
-bool UBlueprintAuditSubsystem::IsAssetCompilationBusy(FString& OutReason)
-{
-	const int32 Remaining = FAssetCompilingManager::Get().GetNumRemainingAssets();
-	if (Remaining > 0)
-	{
-		OutReason = FString::Printf(TEXT("%d asset(s) are still compiling"), Remaining);
-		return true;
-	}
-
-	OutReason.Reset();
-	return false;
-}
-
 bool UBlueprintAuditSubsystem::ShouldYieldToAssetCompilation()
 {
-	FString Reason;
-	if (!IsAssetCompilationBusy(Reason))
+	const int32 Remaining = FAssetCompilingManager::Get().GetNumRemainingAssets();
+
+	// Hysteresis: cross the high mark to start yielding, fall to the low mark to
+	// resume. Resuming the moment the count dips would oscillate around the
+	// threshold and re-trigger the notification churn this gap exists to avoid.
+	const int32 Threshold = bYieldingToCompilation ? CompileResumeThreshold : CompileBacklogThreshold;
+	if (Remaining <= Threshold)
 	{
+		bYieldingToCompilation = false;
 		CompileYieldStartTime = 0.0;
 		return false;
 	}
 
 	const double Now = FPlatformTime::Seconds();
-	if (CompileYieldStartTime == 0.0)
+	if (!bYieldingToCompilation)
 	{
+		bYieldingToCompilation = true;
 		CompileYieldStartTime = Now;
 	}
 
-	// Deliberately not a permanent bypass: once the queue drains, the yield resets
-	// and we go back to giving compilation right of way.
+	// Not a permanent bypass: once the backlog drains to the low mark the timer
+	// resets and compilation gets right of way again.
 	if (Now - CompileYieldStartTime >= MaxCompileYieldSeconds)
 	{
 		return false;
@@ -1017,7 +1011,8 @@ bool UBlueprintAuditSubsystem::ShouldYieldToAssetCompilation()
 	if (Now - LastCompileLogTime >= IdleLogIntervalSeconds)
 	{
 		LastCompileLogTime = Now;
-		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Yielding to asset compilation, %s."), *Reason);
+		UE_LOG(LogFathomUELink, Verbose,
+			TEXT("Fathom: Yielding to asset compilation, %d asset(s) queued."), Remaining);
 	}
 	return true;
 }

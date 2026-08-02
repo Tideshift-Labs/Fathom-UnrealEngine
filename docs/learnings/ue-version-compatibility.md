@@ -14,9 +14,32 @@ All four engines are installed locally, so this is verifiable rather than guesse
 |--------|-------|-----|
 | `FathomUELink` | 5.5 | Core. Must build everywhere. |
 | `FathomUELinkPCG` | 5.5 | |
-| `FathomUELinkStateTree` | **5.6** | Uses the `PropertyBindingUtils` API (`PropertyBindingBindingCollection.h`, `PropertyBindingPath.h`), which does not exist in 5.5. StateTree 5.5 used `FStateTreeEditorPropertyBindings` instead; supporting it would mean a parallel implementation of the binding walk, not a version guard. |
+| `FathomUELinkStateTree` | **5.6** | Five separate 5.6+ APIs, see below. Compiled out entirely on 5.5. |
 
-The StateTree module is an optional plugin module, so a 5.5 user still gets a working plugin; they just get no StateTree audits.
+### Why the StateTree auditor is 5.6+
+
+StateTree moved fast between 5.5 and 5.6. The auditor depends on all of:
+
+| Symbol | Used for |
+|--------|----------|
+| `FPropertyBindingBindingCollection` (shared PropertyBindingUtils framework) | property bindings |
+| `EStateTreeTransitionTrigger::OnDelegate` | delegate transitions (5.5 stops at `OnEvent`) |
+| `UStateTreeState::Description` | state descriptions |
+| `UStateTreeState::TasksCompletion`, `EStateTreeTaskCompletionType` | task completion semantics |
+| `UStateTreeState::bHasCustomTickRate`, `CustomTickRate` | custom tick rates |
+
+5.5 has none of them. On bindings specifically it keeps its own `FStateTreeEditorPropertyBindings`, which exposes only a flat `GetBindings()` over the whole tree, uses a different path type, and has no equivalent descriptor lookup: a parallel implementation, not a guard.
+
+Guarding each individually was considered and rejected. It would leave 5.5 with an audit missing most of the interesting StateTree metadata, which is worse than no audit because a reader treats the file as ground truth, and it would put five maintenance points in the auditor most likely to churn. The module is compiled out wholesale on 5.5 instead.
+
+**Two traps when compiling a module out by version:**
+
+1. `LoadingPhase: None` and an optional plugin dependency do **not** help. UBT compiles every module in a `.uplugin` unconditionally (see `optional-module-loading.md`), so a 5.6-only module breaks the build for *every* 5.5 user, including those who never touch StateTree. The guard has to be in the source.
+2. Keep `IMPLEMENT_MODULE` outside the guard. `TryLoadModulesForPlugin` errors if any module's DLL is missing and takes the whole plugin down with it, so the module must still produce a DLL. It just registers no extension.
+
+### A scoping lesson
+
+The 5.5 gap was originally read as one contained dependency (~90 lines, bindings only). That was wrong: the compiler stops at the first fatal error, so only the first of five gaps was visible. When estimating a cross-version port, enumerate the API surface against the older engine's headers rather than trusting the first build failure.
 
 ## Concrete failure: enum case label for a 5.7-only enumerator
 
@@ -106,6 +129,8 @@ Two gotchas:
 
 - **Keep the `-Package` path short.** UBT hard-fails at 260 characters on intermediate paths, and the nested `HostProject\Plugins\FathomUELink\Intermediate\Build\...\FathomUELinkStateTree\...` layout eats most of the budget. The session scratchpad path is too long.
 - **Do not pass `-NoHostPlatform`.** Every module here is `Type: Editor`; without the host build the command reports `BUILD SUCCESSFUL` in two seconds having compiled nothing.
+
+- **Run them one at a time.** Back-to-back invocations hit `A conflicting instance of AutomationTool is already running` from the previous run's mutex, and concurrent compiles can exhaust PCH memory (`C3859` / `C1076`), which looks like a code failure but is not.
 
 Verifying local behavior (running the editor) is still 5.7-only. These builds catch compile-level breakage, which is the failure mode this doc is about.
 

@@ -1,5 +1,23 @@
 #include "StateTreeAuditor.h"
 
+#include "Misc/EngineVersionComparison.h"
+
+// The StateTree auditor requires UE 5.6 or newer. 5.5 lacks, at minimum:
+//   - the shared PropertyBindingUtils binding collection (property bindings)
+//   - EStateTreeTransitionTrigger::OnDelegate (delegate transitions)
+//   - UStateTreeState::Description
+//   - UStateTreeState::TasksCompletion / EStateTreeTaskCompletionType
+//   - UStateTreeState::bHasCustomTickRate / CustomTickRate
+//
+// Guarding each one individually would leave 5.5 with an audit missing most of
+// the interesting StateTree metadata, and would put five maintenance points in a
+// fast-moving auditor. The module compiles to nothing on 5.5 instead, so the
+// plugin still builds there and every other auditor keeps working. UBT compiles
+// all modules in a .uplugin unconditionally, so this cannot be handled by
+// LoadingPhase or an optional plugin dependency; see
+// docs/learnings/optional-module-loading.md.
+#if !UE_VERSION_OLDER_THAN(5, 6, 0)
+
 #include "StateTree.h"
 #include "StateTreeEditorData.h"
 #include "StateTreeState.h"
@@ -1066,3 +1084,5 @@ FString FStateTreeAuditor::SerializeToMarkdown(const FStateTreeAuditData& Data)
 
 	return Out;
 }
+
+#endif // !UE_VERSION_OLDER_THAN(5, 6, 0)

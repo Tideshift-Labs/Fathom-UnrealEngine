@@ -122,6 +122,12 @@ A concern was raised that UBT might fail to compile the optional module when the
 
 Key insight: `LoadingPhase: None` is a **runtime** control, not a **build-time** control. UBT compiles all modules in the `.uplugin` unconditionally. The engine's pre-built plugin DLLs are always available for linking.
 
+### Corollary: this pattern does not solve engine-version gaps
+
+Because UBT compiles the module unconditionally, an optional module that uses APIs from a newer engine breaks the build for **every** user on an older engine, including those who never enable the optional plugin. `Optional: true` and `Enabled: false` do not gate compilation.
+
+The only fix is a version guard in the source. `FathomUELinkStateTree` does this: the auditor and the extension registration are wrapped in `#if !UE_VERSION_OLDER_THAN(5, 6, 0)`, so on 5.5 the module compiles to just its `IMPLEMENT_MODULE`. Keep `IMPLEMENT_MODULE` **outside** the guard: `TryLoadModulesForPlugin` errors if any module's DLL is missing and blocks the whole plugin, which is the same failure this doc opens with. See `ue-version-compatibility.md`.
+
 ## Important: Delegate Cleanup
 
 The `OnModulesChanged` delegate captures `this`. Always store the handle and remove it in `ShutdownModule()` to avoid dangling pointers:

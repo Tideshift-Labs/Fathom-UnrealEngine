@@ -83,9 +83,11 @@ The stale-check state machine waited only for `IAssetRegistry::IsLoadingAssets()
 
 1. `UBlueprintAuditSubsystem::IsSafeToLoadAssetsNow` requires all of: no PIE session (`GEditor->PlayWorld`), `!IsAsyncLoading()`, `!UE::GetIsEditorLoadingPackage()`, `!IsGarbageCollecting()`.
 2. `WaitForEditorIdle` requires that to hold *continuously* for `IdleSettleSeconds` (5s). A single-sample check would pass in the brief gap between two of the engine's own loads, which is exactly the window that kills you. It gives up after `MaxIdleWaitSeconds` (120s) and proceeds anyway: some projects (World Partition-heavy ones especially) may never go fully idle, and never auditing is worse than the residual risk, which the crash class 5 quarantine makes recoverable. PIE is exempt from the cap, since a session always ends and auditing during one would hitch it badly.
-3. `RunStaleProcessingWithProgressDialog` re-checks per entry, because `FScopedSlowTask::EnterProgressFrame` pumps Slate and can itself kick off a load. If the editor stops being idle mid-dialog it stops, keeps `StaleProcessIndex`, and the ticker resumes once things settle rather than pushing through.
+3. The gate is re-evaluated per entry, not once per run. `ProcessingStale` processes a single entry per ticker callback and calls `WaitForEditorIdle` at the top of every one, so an editor that stops being idle part-way through simply stops advancing and resumes from `StaleProcessIndex` once it settles. The earlier synchronous `FScopedSlowTask` version needed an explicit re-check inside its own loop for the same reason; the tick-driven path gets it for free. See `docs/learnings/audit-compile-deadlock.md` for why that path was replaced.
 
 Phases 1 and 2 (registry scan, background hashing) are deliberately *not* gated: they issue no loads, so gating them would only delay the audit.
+
+Note the ordering in `ProcessingStale`: `WaitForEditorIdle` is a hard-safety gate with a give-up budget, `ShouldYieldToAssetCompilation` is a politeness gate with none. Keep them separate. Folding compilation into `IsSafeToLoadAssetsNow` would let a long compile storm burn the safety budget and then permanently bypass the safety gate.
 
 ## Rules of thumb for new auditors
 

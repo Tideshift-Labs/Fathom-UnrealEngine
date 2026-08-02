@@ -101,20 +101,22 @@ private:
 	void EndProgressNotification();
 
 	/**
-	 * True while the engine has asset compilation outstanding.
+	 * Back off while the engine has a large compile backlog, with hysteresis.
 	 *
-	 * Auditing through a compile backlog is what deadlocked the old synchronous
-	 * path, and it is slow even when it does not: every LoadObject we issue queues
-	 * more compilation, and our background writes contend for the same
-	 * GLargeThreadPool workers. Yielding until the queue drains is both safer and
-	 * faster overall.
-	 */
-	static bool IsAssetCompilationBusy(FString& OutReason);
-
-	/**
-	 * Politeness gate, evaluated every tick and never permanently bypassed.
-	 * Separate from WaitForEditorIdle because compiling is not a safety hazard, so
-	 * it must not burn (or be short-circuited by) the hard-safety give-up budget.
+	 * Deliberately a backlog threshold and not "any compilation at all". Every
+	 * asset we load queues a little compilation of its own, so waiting for a fully
+	 * empty queue serialises load against compile end to end: the audit takes hours
+	 * instead of minutes, and it drives one 0 -> N -> 0 cycle per asset through
+	 * FAsyncCompilationNotification, each of which leaks a permanent completed row
+	 * in the status bar drawer (Update(0) drops the handle without calling
+	 * CancelProgressNotification, and SStatusBar only prunes on cancel).
+	 *
+	 * The point of this gate is to stay out of the way of a genuine compile storm,
+	 * typically at editor startup, not to police our own trickle.
+	 *
+	 * Kept separate from WaitForEditorIdle because compiling is not a safety
+	 * hazard, so it must not burn (or be short-circuited by) the hard-safety
+	 * give-up budget, and it is never permanently bypassed.
 	 */
 	bool ShouldYieldToAssetCompilation();
 
@@ -203,11 +205,14 @@ private:
 	bool bIdleGateBypassed = false;
 
 	// --- Asset compilation politeness gate ---
-	/** When we started yielding to asset compilation, or 0 while it is not busy. */
+	/** When we started yielding to asset compilation, or 0 while not yielding. */
 	double CompileYieldStartTime = 0.0;
 
 	/** Throttles the "yielding to asset compilation" log line. */
 	double LastCompileLogTime = 0.0;
+
+	/** Hysteresis latch: true between crossing the high mark and falling to the low mark. */
+	bool bYieldingToCompilation = false;
 
 	// --- Progress notification ---
 	FProgressNotificationHandle AuditProgressHandle;
@@ -294,4 +299,16 @@ private:
 	 * cap only exists so a never-quiet project still finishes.
 	 */
 	static constexpr double MaxCompileYieldSeconds = 60.0;
+
+	/**
+	 * Start yielding once the engine's compile backlog exceeds this, and resume
+	 * only once it falls back to CompileResumeThreshold.
+	 *
+	 * The gap is what keeps the audit overlapped with compilation instead of
+	 * alternating with it. Waiting for a fully empty queue (a threshold of 0) is
+	 * what made the first version of this gate take hours and spam the status bar
+	 * drawer with one completed row per asset. See ShouldYieldToAssetCompilation.
+	 */
+	static constexpr int32 CompileBacklogThreshold = 64;
+	static constexpr int32 CompileResumeThreshold = 16;
 };

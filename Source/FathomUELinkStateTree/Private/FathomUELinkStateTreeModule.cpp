@@ -1,5 +1,16 @@
 #include "FathomUELinkStateTreeModule.h"
 
+#include "FathomUELinkModule.h"
+#include "Misc/EngineVersionComparison.h"
+
+// See StateTreeAuditor.cpp for why the auditor is 5.6+. On older engines this
+// module still produces a DLL (TryLoadModulesForPlugin errors if any module in
+// the .uplugin is missing, which would take down the whole plugin) but registers
+// no extension, so nothing else in Fathom is affected.
+#define FATHOM_STATETREE_AUDIT_SUPPORTED (!UE_VERSION_OLDER_THAN(5, 6, 0))
+
+#if FATHOM_STATETREE_AUDIT_SUPPORTED
+
 #include "StateTreeAuditor.h"
 #include "StateTree.h"
 #include "Audit/AuditExtensionRegistry.h"
@@ -7,12 +18,17 @@
 #include "Audit/AuditLoadGuard.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "BlueprintAuditSubsystem.h"
-#include "FathomUELinkModule.h"
 
 static constexpr int32 GCInterval = 50;
 
+#endif // FATHOM_STATETREE_AUDIT_SUPPORTED
+
 void FFathomUELinkStateTreeModule::StartupModule()
 {
+#if !FATHOM_STATETREE_AUDIT_SUPPORTED
+	UE_LOG(LogFathomUELink, Log,
+		TEXT("Fathom: StateTree auditing requires UE 5.6 or newer. StateTree assets will not be audited on this engine."));
+#else
 	UE_LOG(LogFathomUELink, Log, TEXT("Fathom: FathomUELinkStateTree module loaded, registering StateTree auditor."));
 
 	FAuditExtensionRegistry::FExtension Ext;
@@ -149,11 +165,14 @@ void FFathomUELinkStateTreeModule::StartupModule()
 	};
 
 	FAuditExtensionRegistry::Get().RegisterExtension(MoveTemp(Ext));
+#endif // FATHOM_STATETREE_AUDIT_SUPPORTED
 }
 
 void FFathomUELinkStateTreeModule::ShutdownModule()
 {
+#if FATHOM_STATETREE_AUDIT_SUPPORTED
 	FAuditExtensionRegistry::Get().UnregisterExtension(TEXT("StateTree"));
+#endif
 	UE_LOG(LogFathomUELink, Log, TEXT("Fathom: FathomUELinkStateTree module unloaded."));
 }
 
