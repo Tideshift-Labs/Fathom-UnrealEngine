@@ -52,7 +52,9 @@ FString SettingsTypeToString(const UPCGSettings* Settings)
  */
 FString FormatAllowedTypes(const FPCGPinProperties& Properties)
 {
-#if UE_VERSION_NEWER_THAN_OR_EQUAL(5, 7, 0)
+// UE_VERSION_NEWER_THAN_OR_EQUAL does not exist before 5.6. !UE_VERSION_OLDER_THAN
+// is the equivalent that compiles on every version we support.
+#if !UE_VERSION_OLDER_THAN(5, 7, 0)
 	return Properties.AllowedTypes.ToString();
 #else
 	static const FProperty* AllowedTypesProp =

@@ -113,10 +113,8 @@ namespace
 		}
 	}
 
-	void WriteBreadcrumb(const FString& PackageName)
-	{
-		FFileHelper::SaveStringToFile(PackageName, *GetBreadcrumbPath());
-	}
+	/** Nesting depth of FScopedAuditBreadcrumb. Only the outermost scope touches the file. */
+	int32 BreadcrumbDepth = 0;
 
 	/** Object path for a package, e.g. /Game/AI/BP_Foo -> /Game/AI/BP_Foo.BP_Foo */
 	FString MakeObjectPath(const FString& PackageName)
@@ -313,11 +311,8 @@ UObject* FAuditLoadGuard::TryLoadAuditableAsset(const FAssetData& AssetData, boo
 		return nullptr;
 	}
 
-	WriteBreadcrumb(PackageName);
-	UObject* Loaded = AssetData.GetAsset();
-	ClearBreadcrumb();
-
-	return Loaded;
+	const FScopedAuditBreadcrumb Breadcrumb(PackageName);
+	return AssetData.GetAsset();
 }
 
 UObject* FAuditLoadGuard::TryLoadAuditableAsset(const FString& PackageName, bool* bOutSkipped)
@@ -331,11 +326,8 @@ UObject* FAuditLoadGuard::TryLoadAuditableAsset(const FString& PackageName, bool
 		return nullptr;
 	}
 
-	WriteBreadcrumb(PackageName);
-	UObject* Loaded = LoadObject<UObject>(nullptr, *MakeObjectPath(PackageName));
-	ClearBreadcrumb();
-
-	return Loaded;
+	const FScopedAuditBreadcrumb Breadcrumb(PackageName);
+	return LoadObject<UObject>(nullptr, *MakeObjectPath(PackageName));
 }
 
 const TArray<FString>& FAuditLoadGuard::GetSeedPackages()
@@ -456,9 +448,37 @@ void FAuditLoadGuard::WriteSkipReport()
 	}
 }
 
+void FAuditLoadGuard::WriteBreadcrumb(const FString& PackageName)
+{
+	// SaveStringToFile closes the handle before returning, so the name is durably
+	// on disk the instant before the risky work starts, and survives a hard abort.
+	FFileHelper::SaveStringToFile(PackageName, *GetBreadcrumbPath());
+}
+
 void FAuditLoadGuard::ClearBreadcrumb()
 {
 	IFileManager::Get().Delete(*GetBreadcrumbPath(), false, true, true);
+}
+
+FScopedAuditBreadcrumb::FScopedAuditBreadcrumb(const FString& PackageName)
+{
+	bOwnsBreadcrumb = (BreadcrumbDepth == 0);
+	++BreadcrumbDepth;
+
+	if (bOwnsBreadcrumb)
+	{
+		FAuditLoadGuard::WriteBreadcrumb(PackageName);
+	}
+}
+
+FScopedAuditBreadcrumb::~FScopedAuditBreadcrumb()
+{
+	--BreadcrumbDepth;
+
+	if (bOwnsBreadcrumb)
+	{
+		FAuditLoadGuard::ClearBreadcrumb();
+	}
 }
 
 const TCHAR* FAuditLoadGuard::ToString(EAuditSkipReason Reason)

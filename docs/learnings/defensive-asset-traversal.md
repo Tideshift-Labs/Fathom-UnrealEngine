@@ -67,6 +67,26 @@ Blast radius is worth watching. One broken Blueprint taints its entire transitiv
 
 One tradeoff to know about: a hard kill of the editor mid-load (task manager, power loss) leaves a breadcrumb behind and quarantines a healthy asset. The cost is one missing audit file, it is reported in the skip report, and deleting the line from `Saved/Fathom/quarantine.txt` undoes it. That is the right side of the trade against an unbootable editor.
 
+### What is *not* in this class
+
+`ParentClass = None` on a Blueprint does **not** reach this assert. `SupportsConstructionScript` calls `IsActorBased`, which is `Blueprint && Blueprint->ParentClass && ParentClass->IsChildOf(AActor)` (`BlueprintEditorUtils.cpp`); a null `ParentClass` makes it return false, so the `check` branch is never entered. Such assets are flagged `Suspect` and still audited. Promoting them to unloadable would drop them *and their entire transitive hard-referencer closure* for no safety benefit, which is a real coverage loss.
+
+## Crash class 6: Loading a healthy asset at the wrong moment
+
+Found via a second real user crash on the same project after crash class 5 was fixed. Same assert, same line, but the log showed no `has no generated class` warning anywhere: the pre-load tag check found nothing wrong, because nothing *was* wrong on disk.
+
+The stale-check state machine waited only for `IAssetRegistry::IsLoadingAssets()` to go false. The asset registry finished scanning while the editor was still streaming its startup map. The first `LoadObject` of Phase 3 landed in that window, forced `FlushAsyncLoading`, and pulled a Blueprint through `PostLoad` before its generated-class export had been created by the in-flight load, landing on the same `check(nullptr != GeneratedClass)`.
+
+**Static inspection can never rule this out.** The failure depends on run-time state, what else happens to be loading right now, not on anything recorded in the asset. Crash class 5's guard and this one are complements, not alternatives.
+
+**Guards**:
+
+1. `UBlueprintAuditSubsystem::IsSafeToLoadAssetsNow` requires all of: no PIE session (`GEditor->PlayWorld`), `!IsAsyncLoading()`, `!UE::GetIsEditorLoadingPackage()`, `!IsGarbageCollecting()`.
+2. `WaitForEditorIdle` requires that to hold *continuously* for `IdleSettleSeconds` (5s). A single-sample check would pass in the brief gap between two of the engine's own loads, which is exactly the window that kills you. It gives up after `MaxIdleWaitSeconds` (120s) and proceeds anyway: some projects (World Partition-heavy ones especially) may never go fully idle, and never auditing is worse than the residual risk, which the crash class 5 quarantine makes recoverable. PIE is exempt from the cap, since a session always ends and auditing during one would hitch it badly.
+3. `RunStaleProcessingWithProgressDialog` re-checks per entry, because `FScopedSlowTask::EnterProgressFrame` pumps Slate and can itself kick off a load. If the editor stops being idle mid-dialog it stops, keeps `StaleProcessIndex`, and the ticker resumes once things settle rather than pushing through.
+
+Phases 1 and 2 (registry scan, background hashing) are deliberately *not* gated: they issue no loads, so gating them would only delay the audit.
+
 ## Rules of thumb for new auditors
 
 1. Never range-for over an engine pointer array (`Nodes`, `Pins`, `LinkedTo`, `Children`) without a null skip on the element.
@@ -76,3 +96,5 @@ One tradeoff to know about: a hard kill of the editor mid-load (task manager, po
 5. Skipping quietly is fine for diff-style sections; emit a placeholder where output is positional (numbered columns, table rows) or referenced elsewhere (parameter names used by override pins).
 6. A cached `FProperty` chain is only as trustworthy as its owner. Verify `GetOwnerStruct()` against the container's class before any `ContainerPtrToValuePtr` walk; valid-looking chains can belong to a different object entirely.
 7. Never call `LoadObject` / `FAssetData::GetAsset` directly from an auditor. Route it through `FAuditLoadGuard::TryLoadAuditableAsset` so the pre-load checks and the crash breadcrumb apply. Some assets cannot be made safe after the load starts.
+8. Never issue a synchronous load from a startup path without gating on `IsSafeToLoadAssetsNow`. A perfectly healthy asset can crash the editor purely because of when you loaded it.
+9. Wrap anything that can crash *per asset*, not just the load, in `FScopedAuditBreadcrumb`. A crash in a gather pass loops on every launch exactly like a crash in `LoadObject`.

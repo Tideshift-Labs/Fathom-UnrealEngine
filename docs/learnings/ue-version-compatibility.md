@@ -1,12 +1,22 @@
-# UE Cross-Version Compatibility (5.5 / 5.6 / 5.7)
+# UE Cross-Version Compatibility (5.5 / 5.6 / 5.7 / 5.8)
 
-How to keep the plugin compiling cleanly across the UE versions we support, when we can only fully verify one of them locally.
+How to keep the plugin compiling cleanly across every UE version we support.
 
 ## Constraint
 
-Project minimum is UE 5.5. Local engine install is 5.7. We have no 5.5 or 5.6 source available on disk. Per CLAUDE.md, the policy has been: write code against 5.7, assume backward compat, fix concrete breakages as they're reported.
+Project minimum is UE 5.5. Development happens against 5.7. Code written only against one version bites on enum tail-additions, newly-added UPROPERTY fields, renamed function signatures, and headers that do not exist yet. The failure mode is a **hard compile error** in the older build (the symbol literally does not exist in that header), not a runtime fallback we can `if`-around.
 
-This works for stable APIs but bites on enum tail-additions, newly-added UPROPERTY fields, and renamed function signatures. The failure mode is a **hard compile error** in the missing-version build (the symbol literally doesn't exist in the older header), not a runtime fallback we can `if`-around.
+All four engines are installed locally, so this is verifiable rather than guessed. See "Test discipline" below for the command.
+
+## Per-module version floors
+
+| Module | Floor | Why |
+|--------|-------|-----|
+| `FathomUELink` | 5.5 | Core. Must build everywhere. |
+| `FathomUELinkPCG` | 5.5 | |
+| `FathomUELinkStateTree` | **5.6** | Uses the `PropertyBindingUtils` API (`PropertyBindingBindingCollection.h`, `PropertyBindingPath.h`), which does not exist in 5.5. StateTree 5.5 used `FStateTreeEditorPropertyBindings` instead; supporting it would mean a parallel implementation of the binding walk, not a version guard. |
+
+The StateTree module is an optional plugin module, so a 5.5 user still gets a working plugin; they just get no StateTree audits.
 
 ## Concrete failure: enum case label for a 5.7-only enumerator
 
@@ -14,9 +24,20 @@ Adding `case EStateTreeExpressionOperand::Multiply: return TEXT("MUL");` to a sw
 
 The fix is straightforward but easy to forget when developing only against 5.7.
 
-## Pattern: `UE_VERSION_NEWER_THAN_OR_EQUAL`
+## Pattern: `!UE_VERSION_OLDER_THAN`, never `UE_VERSION_NEWER_THAN_OR_EQUAL`
 
-Engine ships a comparison macro at `Runtime/Core/Public/Misc/EngineVersionComparison.h`. It is **not auto-included via `CoreMinimal.h`** (verified by grep), so every file that uses it needs the explicit include.
+Engine ships comparison macros at `Runtime/Core/Public/Misc/EngineVersionComparison.h`. They are **not auto-included via `CoreMinimal.h`**, so every file that uses one needs the explicit include.
+
+**`UE_VERSION_NEWER_THAN_OR_EQUAL` does not exist before 5.6.** 5.5's `EngineVersionComparison.h` defines only `UE_VERSION_NEWER_THAN` and `UE_VERSION_OLDER_THAN`. Using it in a version guard produces, on 5.5, an undefined-macro error that the plugin build treats as fatal:
+
+```
+error C4668: 'UE_VERSION_NEWER_THAN_OR_EQUAL' is not defined as a preprocessor macro,
+             replacing with '0' for '#if/#elif'
+```
+
+Note the perverse failure mode: it silently evaluates to `0`, so the guard takes the wrong branch. Only `-WarningsAsErrors` turns that into a visible build failure instead of quietly wrong behavior.
+
+Use the logically identical `!UE_VERSION_OLDER_THAN`, which exists in every version we support:
 
 ```cpp
 #include "Misc/EngineVersionComparison.h"
@@ -25,14 +46,14 @@ switch (Operand)
 {
 case EFoo::Stable:   return TEXT("Stable");
 case EFoo::AlsoOk:   return TEXT("AlsoOk");
-#if UE_VERSION_NEWER_THAN_OR_EQUAL(5, 7, 0)
+#if !UE_VERSION_OLDER_THAN(5, 7, 0)
 case EFoo::NewIn57:  return TEXT("NewIn57");
 #endif
 default:             return TEXT("");
 }
 ```
 
-Sibling macros: `UE_VERSION_OLDER_THAN(major, minor, patch)`, `UE_VERSION_NEWER_THAN(major, minor, patch)`. Engine itself uses these heavily; grep `Engine/Plugins/Cameras/GameplayCameras` for live examples.
+The same applies to guarding an `#include` for a header introduced in a later version.
 
 ## Inverse: an enumerator that was *removed* in a newer version
 
@@ -66,22 +87,31 @@ When writing a `switch` over an unfamiliar UE enum, **eyeball the tail of the en
 - Last entry in the enum list, especially if it has a verbose comment like the others were not getting.
 - Comments explicitly mentioning "5.7" or "Added in".
 - Recent file timestamps in the engine source (less reliable; engine ships rebuilt headers).
-- Plugins that have lots of `UE_VERSION_NEWER_THAN_OR_EQUAL` in their own code typically signal that subsystem evolves often.
+- Plugins that have lots of version guards in their own code typically signal that subsystem evolves often.
 
 For StateTree, GAS, MovieScene, and other rapidly-evolving subsystems, default to suspicion. For Core, Engine, AIModule, and similar long-stable surfaces, less so.
 
 ## Test discipline
 
-Without a local 5.5 / 5.6 install, the test path for these fixes is necessarily indirect:
+Build the plugin standalone against each engine with `RunUAT BuildPlugin`. This compiles every module, including the optional ones, without needing a per-version test project:
 
-- A friend or CI with the older engine builds the plugin and reports failures.
-- Each reported failure becomes a one-symbol guard, confirmed via the engine version it was added in.
-- The CHANGELOG entry calls out the affected versions explicitly so users can match what they're seeing.
+```powershell
+& '<EngineRoot>\Engine\Build\BatchFiles\RunUAT.bat' BuildPlugin `
+    -Plugin="D:\github\Fathom-All\Fathom-UnrealEngine\FathomUELink.uplugin" `
+    -Package="C:\Users\<user>\AppData\Local\Temp\fbp\<ver>" `
+    -TargetPlatforms=Win64 -Rocket
+```
 
-Setting up a 5.5 or 5.6 install just for plugin verification would be cleaner but is out of scope today.
+Two gotchas:
+
+- **Keep the `-Package` path short.** UBT hard-fails at 260 characters on intermediate paths, and the nested `HostProject\Plugins\FathomUELink\Intermediate\Build\...\FathomUELinkStateTree\...` layout eats most of the budget. The session scratchpad path is too long.
+- **Do not pass `-NoHostPlatform`.** Every module here is `Type: Editor`; without the host build the command reports `BUILD SUCCESSFUL` in two seconds having compiled nothing.
+
+Verifying local behavior (running the editor) is still 5.7-only. These builds catch compile-level breakage, which is the failure mode this doc is about.
 
 ## Files
 
 - `Source/FathomUELink/Private/Audit/BlueprintGraphAuditor.cpp`: ordinal-comparison pattern for `EMessageSeverity::CriticalError`.
-- `Source/FathomUELinkStateTree/Private/StateTreeAuditor.cpp`: `UE_VERSION_NEWER_THAN_OR_EQUAL` guard for `EStateTreeExpressionOperand::Multiply`.
+- `Source/FathomUELinkStateTree/Private/StateTreeAuditor.cpp`: `!UE_VERSION_OLDER_THAN` guard for `EStateTreeExpressionOperand::Multiply`.
+- `Source/FathomUELinkPCG/Private/PCGGraphAuditor.cpp`: same pattern for `FPCGPinProperties::AllowedTypes`.
 - `Misc/EngineVersionComparison.h`: where the comparison macros live; explicit include required.

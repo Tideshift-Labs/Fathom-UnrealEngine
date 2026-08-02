@@ -21,7 +21,9 @@
 #include "BehaviorTree/BehaviorTree.h"
 #include "Audit/AuditExtensionRegistry.h"
 #include "UObject/ObjectSaveContext.h"
+#include "Editor.h"
 #include "Misc/App.h"
+#include "Misc/CoreMisc.h"
 #include "Misc/ScopedSlowTask.h"
 
 void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -655,6 +657,13 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 
 	case EStaleCheckPhase::ProcessingStale:
 	{
+		// Nothing below this point may run while the engine has loads of its own
+		// in flight. See IsSafeToLoadAssetsNow.
+		if (!WaitForEditorIdle())
+		{
+			return true;
+		}
+
 		// Pace one entry every Nth tick. LoadObject is the indivisible hitch unit;
 		// spacing keeps each individual frame freeze short and gives the editor
 		// breathing room between hitches.
@@ -686,12 +695,23 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 
 	case EStaleCheckPhase::ProcessingStaleWithProgress:
 	{
+		if (!WaitForEditorIdle())
+		{
+			return true;
+		}
+
 		// Run synchronously inside an FScopedSlowTask. This blocks the ticker for
 		// the duration of the bulk re-audit, but the slow task pumps Slate during
 		// EnterProgressFrame so the editor remains responsive (dialog redraws,
 		// cancel button works). Used when the stale count is large enough that
 		// invisible ticker pacing would mean minutes of mystery freezes.
-		RunStaleProcessingWithProgressDialog();
+		if (!RunStaleProcessingWithProgressDialog())
+		{
+			// Stopped early because the editor started loading something. Resume
+			// from StaleProcessIndex once it settles again.
+			return true;
+		}
+
 		StaleCheckPhase = EStaleCheckPhase::Done;
 		return true;
 	}
@@ -722,6 +742,91 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 	}
 }
 
+bool UBlueprintAuditSubsystem::IsPlayInEditorActive()
+{
+	return GEditor != nullptr && GEditor->PlayWorld != nullptr;
+}
+
+bool UBlueprintAuditSubsystem::IsSafeToLoadAssetsNow(FString& OutReason)
+{
+	if (IsPlayInEditorActive())
+	{
+		OutReason = TEXT("a PIE session is running");
+		return false;
+	}
+
+	if (IsAsyncLoading())
+	{
+		OutReason = TEXT("async loading is in flight");
+		return false;
+	}
+
+	if (UE::GetIsEditorLoadingPackage())
+	{
+		OutReason = TEXT("the editor is loading a package");
+		return false;
+	}
+
+	if (IsGarbageCollecting())
+	{
+		OutReason = TEXT("garbage collection is running");
+		return false;
+	}
+
+	OutReason.Reset();
+	return true;
+}
+
+bool UBlueprintAuditSubsystem::WaitForEditorIdle()
+{
+	if (bIdleGateBypassed)
+	{
+		return true;
+	}
+
+	const double Now = FPlatformTime::Seconds();
+	if (IdleWaitStartTime == 0.0)
+	{
+		IdleWaitStartTime = Now;
+	}
+
+	FString Reason;
+	if (!IsSafeToLoadAssetsNow(Reason))
+	{
+		EditorIdleSince = 0.0;
+
+		// A PIE session always ends, and auditing during one would hitch it badly.
+		// Wait it out without burning the give-up budget.
+		if (IsPlayInEditorActive())
+		{
+			IdleWaitStartTime = Now;
+		}
+		else if (Now - IdleWaitStartTime >= MaxIdleWaitSeconds)
+		{
+			bIdleGateBypassed = true;
+			UE_LOG(LogFathomUELink, Warning,
+				TEXT("Fathom: The editor has not gone idle after %.0fs (%s). Proceeding with the audit anyway. ")
+				TEXT("If this crashes, the asset is named in Saved/Fathom/quarantine.txt and skipped next launch."),
+				MaxIdleWaitSeconds, *Reason);
+			return true;
+		}
+
+		if (Now - LastIdleLogTime >= IdleLogIntervalSeconds)
+		{
+			LastIdleLogTime = Now;
+			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Deferring audit loads, %s."), *Reason);
+		}
+		return false;
+	}
+
+	if (EditorIdleSince == 0.0)
+	{
+		EditorIdleSince = Now;
+	}
+
+	return (Now - EditorIdleSince) >= IdleSettleSeconds;
+}
+
 void UBlueprintAuditSubsystem::FilterUnloadableStaleEntries()
 {
 	const int32 BeforeCount = StaleCheckEntries.Num();
@@ -750,6 +855,10 @@ void UBlueprintAuditSubsystem::FilterUnloadableStaleEntries()
 void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& StaleEntry)
 {
 	const FString& PackageName = StaleEntry.PackageName;
+
+	// Cover the gather passes too, not just the load. A crash anywhere in here
+	// repeats on every editor launch, and the quarantine is what breaks the loop.
+	const FScopedAuditBreadcrumb Breadcrumb(PackageName);
 
 	switch (StaleEntry.AssetType)
 	{
@@ -870,27 +979,42 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	}
 }
 
-void UBlueprintAuditSubsystem::RunStaleProcessingWithProgressDialog()
+bool UBlueprintAuditSubsystem::RunStaleProcessingWithProgressDialog()
 {
 	const int32 Total = StaleEntries.Num();
 	if (Total == 0)
 	{
-		return;
+		return true;
 	}
 
+	const int32 StartIndex = StaleProcessIndex;
+
 	FScopedSlowTask SlowTask(
-		static_cast<float>(Total),
+		static_cast<float>(Total - StartIndex),
 		NSLOCTEXT("Fathom", "ReAuditingAssets",
 			"Fathom: Re-auditing assets after schema or content update..."));
 	SlowTask.MakeDialog(/*bShowCancelButton=*/ true);
 
 	int32 CancelledAt = INDEX_NONE;
-	for (int32 i = 0; i < Total; ++i)
+	for (int32 i = StartIndex; i < Total; ++i)
 	{
 		if (SlowTask.ShouldCancel())
 		{
 			CancelledAt = i;
 			break;
+		}
+
+		// EnterProgressFrame pumps Slate, which can itself kick off a load. If the
+		// editor stops being idle mid-dialog, stop rather than push through: the
+		// ticker resumes from StaleProcessIndex once it settles again.
+		FString Reason;
+		if (!bIdleGateBypassed && !IsSafeToLoadAssetsNow(Reason))
+		{
+			UE_LOG(LogFathomUELink, Display,
+				TEXT("Fathom: Pausing re-audit at %d/%d, %s. Resuming when the editor is idle."),
+				i, Total, *Reason);
+			EditorIdleSince = 0.0;
+			return false;
 		}
 
 		const FStaleCheckEntry& Entry = StaleEntries[i];
@@ -922,6 +1046,8 @@ void UBlueprintAuditSubsystem::RunStaleProcessingWithProgressDialog()
 			TEXT("Fathom: Re-audit cancelled by user at %d/%d. Remaining assets will be re-checked on next editor launch."),
 			CancelledAt, Total);
 	}
+
+	return true;
 }
 
 void UBlueprintAuditSubsystem::DispatchBackgroundWrite(FBlueprintAuditData&& Data)

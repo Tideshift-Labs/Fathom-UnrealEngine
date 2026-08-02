@@ -27,6 +27,7 @@ public class FathomUELink : ModuleRules
 			"RigVMDeveloper",
 			"UMG",
 			"UMGEditor",
+			"UnrealEd",
 		});
 
 		if (Target.Platform == UnrealTargetPlatform.Win64)

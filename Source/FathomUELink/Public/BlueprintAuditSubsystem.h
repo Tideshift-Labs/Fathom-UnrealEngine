@@ -89,12 +89,38 @@ private:
 	void ProcessSingleStaleEntry(const FStaleCheckEntry& Entry);
 
 	/**
-	 * Run the entire StaleEntries set synchronously inside an FScopedSlowTask,
+	 * Process StaleEntries from StaleProcessIndex inside an FScopedSlowTask,
 	 * showing a cancelable progress dialog. Used when the stale count is large
 	 * (e.g. schema bump or first run): one big visible operation beats minutes
 	 * of invisible per-frame stutter. Must be called on the game thread.
+	 *
+	 * Returns false if it stopped early because the editor started loading
+	 * something mid-run; StaleProcessIndex holds the resume point. Returns true
+	 * when the run finished or the user cancelled it.
 	 */
-	void RunStaleProcessingWithProgressDialog();
+	bool RunStaleProcessingWithProgressDialog();
+
+	/** True while a PIE session is running. */
+	static bool IsPlayInEditorActive();
+
+	/**
+	 * True when the editor is quiescent enough to issue a synchronous asset load.
+	 *
+	 * Loading an asset while the engine has loads of its own in flight can pull a
+	 * Blueprint through PostLoad before its generated class export exists, which
+	 * lands on check(nullptr != GeneratedClass) in UBlueprint::PostLoad. The asset
+	 * is fine on disk, so no registry-tag check can predict it: the failure depends
+	 * on what else is loading right now. OutReason is set when this returns false.
+	 */
+	static bool IsSafeToLoadAssetsNow(FString& OutReason);
+
+	/**
+	 * Ticker-driven gate in front of every load phase. Returns true only once
+	 * IsSafeToLoadAssetsNow has held continuously for IdleSettleSeconds, so we do
+	 * not start loading in a brief gap between two of the engine's own loads.
+	 * Gives up after MaxIdleWaitSeconds and proceeds anyway.
+	 */
+	bool WaitForEditorIdle();
 
 	/** Walk the audit directory and delete audit files whose source .uasset no longer exists. */
 	void SweepOrphanedAuditFiles();
@@ -135,6 +161,19 @@ private:
 	int32 TickFrameCounter = 0;
 	double StaleCheckStartTime = 0.0;
 
+	// --- Idle gate ---
+	/** When IsSafeToLoadAssetsNow last became true, or 0 while it is false. */
+	double EditorIdleSince = 0.0;
+
+	/** When we started waiting for the editor to settle, or 0 before the first wait. */
+	double IdleWaitStartTime = 0.0;
+
+	/** Throttles the "waiting for the editor" log line. */
+	double LastIdleLogTime = 0.0;
+
+	/** Set once we give up waiting. From then on loads proceed unconditionally. */
+	bool bIdleGateBypassed = false;
+
 	/** Phase 2: background future that computes hashes and returns stale entries. */
 	TFuture<TArray<FStaleCheckEntry>> Phase2Future;
 
@@ -162,4 +201,23 @@ private:
 	static constexpr int32 SlowTaskThreshold = 25;
 
 	static constexpr int32 GCInterval = 50;
+
+	/**
+	 * How long IsSafeToLoadAssetsNow must hold continuously before we start
+	 * loading. The engine's startup loads come in bursts with short gaps; a
+	 * settle window keeps us out of those gaps.
+	 */
+	static constexpr double IdleSettleSeconds = 5.0;
+
+	/**
+	 * How long to wait for the editor to settle before proceeding anyway. Some
+	 * projects (World Partition-heavy ones especially) may never go fully idle,
+	 * and never auditing at all is worse than the residual risk: the breadcrumb
+	 * quarantine in FAuditLoadGuard makes a crash cost one launch, not a loop.
+	 * A running PIE session is exempt from this cap and is always waited out.
+	 */
+	static constexpr double MaxIdleWaitSeconds = 120.0;
+
+	/** Minimum gap between "waiting for the editor" log lines. */
+	static constexpr double IdleLogIntervalSeconds = 15.0;
 };

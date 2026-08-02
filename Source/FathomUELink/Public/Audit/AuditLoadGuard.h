@@ -95,9 +95,35 @@ struct FATHOMUELINK_API FAuditLoadGuard
 	/** Write Saved/Fathom/skipped.md, or delete it when nothing was skipped. */
 	static void WriteSkipReport();
 
+	/** Write the crash breadcrumb for a package. Prefer FScopedAuditBreadcrumb. */
+	static void WriteBreadcrumb(const FString& PackageName);
+
 	/** Clear the crash breadcrumb. Call on clean shutdown. */
 	static void ClearBreadcrumb();
 
 	/** Stable identifier for a skip reason, used in the report and the manifest JSON. */
 	static const TCHAR* ToString(EAuditSkipReason Reason);
+};
+
+/**
+ * RAII crash breadcrumb.
+ *
+ * Widen this around everything an asset can crash in, not just the load call.
+ * A crash inside a gather pass loops on every editor launch exactly like a crash
+ * inside LoadObject, and the quarantine is the only thing that breaks the loop.
+ *
+ * Re-entrant: nested scopes are no-ops, so wrapping a whole per-asset audit does
+ * not fight with the breadcrumb TryLoadAuditableAsset writes internally.
+ */
+struct FATHOMUELINK_API FScopedAuditBreadcrumb
+{
+	explicit FScopedAuditBreadcrumb(const FString& PackageName);
+	~FScopedAuditBreadcrumb();
+
+	FScopedAuditBreadcrumb(const FScopedAuditBreadcrumb&) = delete;
+	FScopedAuditBreadcrumb& operator=(const FScopedAuditBreadcrumb&) = delete;
+
+private:
+	/** True when this scope is the outermost one and therefore owns the file. */
+	bool bOwnsBreadcrumb = false;
 };

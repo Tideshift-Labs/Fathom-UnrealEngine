@@ -5,7 +5,6 @@
 #include "StateTreeState.h"
 #include "StateTreeEditorNode.h"
 #include "StateTreeTypes.h"
-#include "StateTreeTasksStatus.h"
 #include "Misc/EngineVersionComparison.h"
 #include "Audit/AuditFileUtils.h"
 #include "Audit/AuditHelpers.h"
@@ -112,7 +111,9 @@ static FString ExpressionOperandToString(EStateTreeExpressionOperand Operand)
 	case EStateTreeExpressionOperand::Copy:     return TEXT("");
 	case EStateTreeExpressionOperand::And:      return TEXT("AND");
 	case EStateTreeExpressionOperand::Or:       return TEXT("OR");
-#if UE_VERSION_NEWER_THAN_OR_EQUAL(5, 7, 0)
+// UE_VERSION_NEWER_THAN_OR_EQUAL does not exist before 5.6. !UE_VERSION_OLDER_THAN
+// is the equivalent that compiles on every version we support.
+#if !UE_VERSION_OLDER_THAN(5, 7, 0)
 	// Multiply was added to EStateTreeExpressionOperand in UE 5.7.
 	case EStateTreeExpressionOperand::Multiply: return TEXT("MUL");
 #endif
