@@ -4,6 +4,7 @@
 #include "StateTree.h"
 #include "Audit/AuditExtensionRegistry.h"
 #include "Audit/AuditFileUtils.h"
+#include "Audit/AuditLoadGuard.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "BlueprintAuditSubsystem.h"
 #include "FathomUELinkModule.h"
@@ -34,7 +35,13 @@ void FFathomUELinkStateTreeModule::StartupModule()
 				continue;
 			}
 
-			const UStateTree* ST = Cast<UStateTree>(Asset.GetAsset());
+			bool bSkipped = false;
+			const UStateTree* ST = Cast<UStateTree>(FAuditLoadGuard::TryLoadAuditableAsset(Asset, &bSkipped));
+			if (bSkipped)
+			{
+				++OutSkip;
+				continue;
+			}
 			if (!ST)
 			{
 				++OutFail;
@@ -115,8 +122,7 @@ void FFathomUELinkStateTreeModule::StartupModule()
 			return {};
 		}
 
-		const FString AssetPath = StaleEntry.PackageName + TEXT(".") + FPackageName::GetShortName(StaleEntry.PackageName);
-		UStateTree* ST = LoadObject<UStateTree>(nullptr, *AssetPath);
+		UStateTree* ST = Cast<UStateTree>(FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.PackageName));
 		if (!ST)
 		{
 			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load StateTree %s for re-audit"), *StaleEntry.PackageName);

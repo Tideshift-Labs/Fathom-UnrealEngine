@@ -75,6 +75,13 @@ private:
 	bool OnStaleCheckTick(float DeltaTime);
 
 	/**
+	 * Drop every stale entry whose package cannot be safely loaded, after the
+	 * extension auditors have contributed theirs. Filtering centrally means a new
+	 * extension inherits the protection instead of having to remember it.
+	 */
+	void FilterUnloadableStaleEntries();
+
+	/**
 	 * Re-audit a single stale entry on the game thread: LoadObject + Gather + dispatch
 	 * background serialize/write. Shared by the small-batch ticker path and the
 	 * FScopedSlowTask bulk path.

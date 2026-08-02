@@ -13,6 +13,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Audit/AuditFileUtils.h"
+#include "Audit/AuditLoadGuard.h"
 #include "Audit/MaterialAuditor.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstance.h"
@@ -103,6 +104,10 @@ void UBlueprintAuditSubsystem::Deinitialize()
 	}
 
 	PendingFutures.Empty();
+
+	// 4. Clear the crash breadcrumb. Reaching here means we shut down cleanly, so
+	// nothing we loaded should be quarantined on the next launch.
+	FAuditLoadGuard::ClearBreadcrumb();
 
 	UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Subsystem deinitialized."));
 
@@ -371,6 +376,10 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 		StaleCheckEntries.Reset();
 
+		// Decide, before anything is loaded, which packages are fatal to touch.
+		// The registry has finished scanning by this point.
+		FAuditLoadGuard::Initialize(AssetRegistry);
+
 		// Blueprints
 		{
 			TArray<FAssetData> AllBlueprints;
@@ -558,6 +567,10 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 			}
 		}
 
+		// Filter once, after extensions have contributed, so every auditor is
+		// covered whether or not it checked for itself.
+		FilterUnloadableStaleEntries();
+
 		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check Phase 1 complete: %d assets to check"), StaleCheckEntries.Num());
 
 		// Dispatch Phase 2 to a background thread: hash comparison
@@ -691,6 +704,11 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 
 		SweepOrphanedAuditFiles();
 
+		// Tell the user what was left out, and why. A silently absent audit file
+		// is indistinguishable from a Fathom bug.
+		FAuditLoadGuard::WriteSkipReport();
+		FAuditFileUtils::WriteAuditManifest();
+
 		// Clean up state
 		StaleCheckEntries.Empty();
 		StaleEntries.Empty();
@@ -704,16 +722,40 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 	}
 }
 
+void UBlueprintAuditSubsystem::FilterUnloadableStaleEntries()
+{
+	const int32 BeforeCount = StaleCheckEntries.Num();
+	if (BeforeCount == 0)
+	{
+		return;
+	}
+
+	StaleCheckEntries.RemoveAll([](const FStaleCheckEntry& Entry)
+	{
+		return FAuditLoadGuard::IsUnloadable(Entry.PackageName);
+	});
+
+	const int32 RemovedCount = BeforeCount - StaleCheckEntries.Num();
+	if (RemovedCount > 0)
+	{
+		// Log the blast radius explicitly: one broken asset can taint a large
+		// share of a project, and losing that much coverage should be visible.
+		UE_LOG(LogFathomUELink, Warning,
+			TEXT("Fathom: Excluding %d of %d asset(s) (%.1f%%) from the audit because they cannot be safely loaded. ")
+			TEXT("See Saved/Fathom/skipped.md."),
+			RemovedCount, BeforeCount, 100.0f * RemovedCount / BeforeCount);
+	}
+}
+
 void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& StaleEntry)
 {
 	const FString& PackageName = StaleEntry.PackageName;
-	const FString AssetPath = PackageName + TEXT(".") + FPackageName::GetShortName(PackageName);
 
 	switch (StaleEntry.AssetType)
 	{
 	case EAuditAssetType::Blueprint:
 	{
-		UBlueprint* BP = LoadObject<UBlueprint>(nullptr, *AssetPath);
+		UBlueprint* BP = Cast<UBlueprint>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
 		if (!BP)
 		{
 			++StaleFailedCount;
@@ -737,7 +779,7 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	}
 	case EAuditAssetType::DataTable:
 	{
-		UDataTable* DT = LoadObject<UDataTable>(nullptr, *AssetPath);
+		UDataTable* DT = Cast<UDataTable>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
 		if (!DT)
 		{
 			++StaleFailedCount;
@@ -751,7 +793,7 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	}
 	case EAuditAssetType::DataAsset:
 	{
-		UDataAsset* DA = LoadObject<UDataAsset>(nullptr, *AssetPath);
+		UDataAsset* DA = Cast<UDataAsset>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
 		if (!DA)
 		{
 			++StaleFailedCount;
@@ -765,7 +807,7 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	}
 	case EAuditAssetType::UserDefinedStruct:
 	{
-		UUserDefinedStruct* UDS = LoadObject<UUserDefinedStruct>(nullptr, *AssetPath);
+		UUserDefinedStruct* UDS = Cast<UUserDefinedStruct>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
 		if (!UDS)
 		{
 			++StaleFailedCount;
@@ -779,7 +821,7 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	}
 	case EAuditAssetType::Material:
 	{
-		UMaterialInterface* Mat = LoadObject<UMaterialInterface>(nullptr, *AssetPath);
+		UMaterialInterface* Mat = Cast<UMaterialInterface>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
 		if (!Mat)
 		{
 			++StaleFailedCount;
@@ -793,7 +835,7 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	}
 	case EAuditAssetType::BehaviorTree:
 	{
-		UBehaviorTree* BT = LoadObject<UBehaviorTree>(nullptr, *AssetPath);
+		UBehaviorTree* BT = Cast<UBehaviorTree>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
 		if (!BT)
 		{
 			++StaleFailedCount;

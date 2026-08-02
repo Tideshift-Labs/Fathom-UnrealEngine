@@ -1,5 +1,6 @@
 #include "Audit/AuditFileUtils.h"
 
+#include "Audit/AuditLoadGuard.h"
 #include "FathomUELinkModule.h"
 #include "Engine/Blueprint.h"
 #include "EdGraph/EdGraphPin.h"
@@ -57,6 +58,25 @@ namespace
 		FScopeLock Lock(&CacheLock);
 		Cache.Add(MountName, bIsProjectPlugin);
 		return bIsProjectPlugin;
+	}
+
+	FString EscapeManifestJson(const FString& In)
+	{
+		FString Out;
+		Out.Reserve(In.Len() + 8);
+		for (const TCHAR Ch : In)
+		{
+			switch (Ch)
+			{
+			case TEXT('"'):  Out += TEXT("\\\""); break;
+			case TEXT('\\'): Out += TEXT("\\\\"); break;
+			case TEXT('\n'): Out += TEXT("\\n"); break;
+			case TEXT('\r'): Out += TEXT("\\r"); break;
+			case TEXT('\t'): Out += TEXT("\\t"); break;
+			default:         Out.AppendChar(Ch); break;
+			}
+		}
+		return Out;
 	}
 }
 
@@ -271,9 +291,29 @@ void FAuditFileUtils::WriteAuditManifest()
 	const FString VersionDir = FString::Printf(TEXT("v%d"), AuditSchemaVersion);
 	const FString AuditDir = FString::Printf(TEXT("Saved/Fathom/Audit/%s"), *VersionDir);
 
+	// Assets deliberately left without an audit file. Surfaced here so tooling can
+	// tell "this asset is broken" apart from "Fathom missed it".
+	FString SkippedJson;
+	{
+		const TArray<FAuditSkipRecord>& Records = FAuditLoadGuard::GetSkipRecords();
+		for (int32 i = 0; i < Records.Num(); ++i)
+		{
+			SkippedJson += FString::Printf(
+				TEXT("%s\n    {\"package\": \"%s\", \"reason\": \"%s\", \"detail\": \"%s\"}"),
+				i == 0 ? TEXT("") : TEXT(","),
+				*EscapeManifestJson(Records[i].PackageName),
+				FAuditLoadGuard::ToString(Records[i].Reason),
+				*EscapeManifestJson(Records[i].Detail));
+		}
+		if (!SkippedJson.IsEmpty())
+		{
+			SkippedJson += TEXT("\n  ");
+		}
+	}
+
 	const FString Json = FString::Printf(
-		TEXT("{\n  \"version\": %d,\n  \"auditDir\": \"%s\"\n}\n"),
-		AuditSchemaVersion, *AuditDir);
+		TEXT("{\n  \"version\": %d,\n  \"auditDir\": \"%s\",\n  \"skipped\": [%s]\n}\n"),
+		AuditSchemaVersion, *AuditDir, *SkippedJson);
 
 	const FString ManifestPath = FPaths::ConvertRelativePathToFull(
 		FPaths::ProjectDir() / TEXT("Saved") / TEXT("Fathom") / TEXT("audit-manifest.json"));

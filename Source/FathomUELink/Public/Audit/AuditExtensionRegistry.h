@@ -27,6 +27,14 @@ struct FATHOMUELINK_API FAuditWriteTask
  * Optional modules (e.g. FathomUELinkStateTree) register callbacks during
  * StartupModule(). The commandlet, subsystem, and stale checker invoke these
  * callbacks at the appropriate points in their pipelines.
+ *
+ * Loading rule for extension authors: never call LoadObject or
+ * FAssetData::GetAsset directly. Route every load through
+ * FAuditLoadGuard::TryLoadAuditableAsset. Some user assets terminate the process
+ * inside LoadObject, and only a pre-load check can prevent it. Stale-check
+ * entries contributed by BuildStaleCheckList are filtered centrally, so
+ * ReAuditStaleEntry never receives a known-unloadable package, but BatchAudit
+ * scans the registry itself and must use the guard.
  */
 struct FATHOMUELINK_API FAuditExtensionRegistry
 {

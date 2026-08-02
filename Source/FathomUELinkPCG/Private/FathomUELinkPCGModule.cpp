@@ -4,6 +4,7 @@
 #include "PCGGraph.h"
 #include "Audit/AuditExtensionRegistry.h"
 #include "Audit/AuditFileUtils.h"
+#include "Audit/AuditLoadGuard.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "BlueprintAuditSubsystem.h"
 #include "FathomUELinkModule.h"
@@ -98,7 +99,13 @@ void FFathomUELinkPCGModule::StartupModule()
 				continue;
 			}
 
-			UObject* Loaded = Asset.GetAsset();
+			bool bSkipped = false;
+			UObject* Loaded = FAuditLoadGuard::TryLoadAuditableAsset(Asset, &bSkipped);
+			if (bSkipped)
+			{
+				++OutSkip;
+				continue;
+			}
 			if (!Loaded)
 			{
 				++OutFail;
@@ -160,8 +167,7 @@ void FFathomUELinkPCGModule::StartupModule()
 			return {};
 		}
 
-		const FString AssetPath = StaleEntry.PackageName + TEXT(".") + FPackageName::GetShortName(StaleEntry.PackageName);
-		UObject* Loaded = LoadObject<UObject>(nullptr, *AssetPath);
+		UObject* Loaded = FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.PackageName);
 		if (!Loaded)
 		{
 			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load PCG asset %s for re-audit"), *StaleEntry.PackageName);

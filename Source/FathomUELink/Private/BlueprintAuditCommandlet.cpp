@@ -9,6 +9,7 @@
 #include "Engine/DataTable.h"
 #include "StructUtils/UserDefinedStruct.h"
 #include "Audit/AuditFileUtils.h"
+#include "Audit/AuditLoadGuard.h"
 #include "Audit/MaterialAuditor.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceConstant.h"
@@ -38,17 +39,23 @@ int32 UBlueprintAuditCommandlet::Main(const FString& Params)
 	IAssetRegistry& AssetRegistry = AssetRegistryModule.Get();
 	AssetRegistry.SearchAllAssets(true);
 
+	// Decide which packages are fatal to load before anything is loaded.
+	FAuditLoadGuard::Initialize(AssetRegistry);
+
 	// --- Single-asset mode: write one audit file ---
 	if (!AssetPath.IsEmpty())
 	{
-		UBlueprint* BP = LoadObject<UBlueprint>(nullptr, *AssetPath);
-		if (!BP)
+		const FString RequestedPackage = FPackageName::ObjectPathToPackageName(AssetPath);
+		if (FAuditLoadGuard::IsUnloadable(RequestedPackage))
 		{
-			// Try appending asset name for package-style paths like /Game/UI/WBP_Foo
-			const FString AssetName = FPackageName::GetShortName(AssetPath);
-			const FString FullPath = AssetPath + TEXT(".") + AssetName;
-			BP = LoadObject<UBlueprint>(nullptr, *FullPath);
+			UE_LOG(LogFathomUELink, Error,
+				TEXT("Fathom: Refusing to load %s, it cannot be loaded without terminating the editor. See Saved/Fathom/skipped.md."),
+				*AssetPath);
+			FAuditLoadGuard::WriteSkipReport();
+			return 1;
 		}
+
+		UBlueprint* BP = Cast<UBlueprint>(FAuditLoadGuard::TryLoadAuditableAsset(RequestedPackage));
 
 		if (!BP)
 		{
@@ -105,7 +112,13 @@ int32 UBlueprintAuditCommandlet::Main(const FString& Params)
 			continue;
 		}
 
-		UBlueprint* BP = Cast<UBlueprint>(Asset.GetAsset());
+		bool bSkipped = false;
+		UBlueprint* BP = Cast<UBlueprint>(FAuditLoadGuard::TryLoadAuditableAsset(Asset, &bSkipped));
+		if (bSkipped)
+		{
+			++SkipCount;
+			continue;
+		}
 		if (!BP)
 		{
 			++FailCount;
@@ -160,7 +173,13 @@ int32 UBlueprintAuditCommandlet::Main(const FString& Params)
 				continue;
 			}
 
-			const UDataTable* DT = Cast<UDataTable>(Asset.GetAsset());
+			bool bSkipped = false;
+			const UDataTable* DT = Cast<UDataTable>(FAuditLoadGuard::TryLoadAuditableAsset(Asset, &bSkipped));
+			if (bSkipped)
+			{
+				++SkipCount;
+				continue;
+			}
 			if (!DT)
 			{
 				++FailCount;
@@ -219,7 +238,13 @@ int32 UBlueprintAuditCommandlet::Main(const FString& Params)
 				continue;
 			}
 
-			const UDataAsset* DA = Cast<UDataAsset>(Asset.GetAsset());
+			bool bSkipped = false;
+			const UDataAsset* DA = Cast<UDataAsset>(FAuditLoadGuard::TryLoadAuditableAsset(Asset, &bSkipped));
+			if (bSkipped)
+			{
+				++SkipCount;
+				continue;
+			}
 			if (!DA)
 			{
 				++FailCount;
@@ -261,7 +286,13 @@ int32 UBlueprintAuditCommandlet::Main(const FString& Params)
 				continue;
 			}
 
-			const UUserDefinedStruct* UDS = Cast<UUserDefinedStruct>(Asset.GetAsset());
+			bool bSkipped = false;
+			const UUserDefinedStruct* UDS = Cast<UUserDefinedStruct>(FAuditLoadGuard::TryLoadAuditableAsset(Asset, &bSkipped));
+			if (bSkipped)
+			{
+				++SkipCount;
+				continue;
+			}
 			if (!UDS)
 			{
 				++FailCount;
@@ -303,7 +334,13 @@ int32 UBlueprintAuditCommandlet::Main(const FString& Params)
 				continue;
 			}
 
-			const UMaterial* Mat = Cast<UMaterial>(Asset.GetAsset());
+			bool bSkipped = false;
+			const UMaterial* Mat = Cast<UMaterial>(FAuditLoadGuard::TryLoadAuditableAsset(Asset, &bSkipped));
+			if (bSkipped)
+			{
+				++SkipCount;
+				continue;
+			}
 			if (!Mat)
 			{
 				++FailCount;
@@ -345,7 +382,13 @@ int32 UBlueprintAuditCommandlet::Main(const FString& Params)
 				continue;
 			}
 
-			const UMaterialInstanceConstant* MI = Cast<UMaterialInstanceConstant>(Asset.GetAsset());
+			bool bSkipped = false;
+			const UMaterialInstanceConstant* MI = Cast<UMaterialInstanceConstant>(FAuditLoadGuard::TryLoadAuditableAsset(Asset, &bSkipped));
+			if (bSkipped)
+			{
+				++SkipCount;
+				continue;
+			}
 			if (!MI)
 			{
 				++FailCount;
@@ -387,7 +430,13 @@ int32 UBlueprintAuditCommandlet::Main(const FString& Params)
 				continue;
 			}
 
-			const UBehaviorTree* BT = Cast<UBehaviorTree>(Asset.GetAsset());
+			bool bSkipped = false;
+			const UBehaviorTree* BT = Cast<UBehaviorTree>(FAuditLoadGuard::TryLoadAuditableAsset(Asset, &bSkipped));
+			if (bSkipped)
+			{
+				++SkipCount;
+				continue;
+			}
 			if (!BT)
 			{
 				++FailCount;
@@ -423,6 +472,10 @@ int32 UBlueprintAuditCommandlet::Main(const FString& Params)
 		}
 	}
 
+	// Report what was left out before writing the manifest: the manifest embeds
+	// the same skip list.
+	FAuditLoadGuard::WriteSkipReport();
+	FAuditLoadGuard::ClearBreadcrumb();
 	FAuditFileUtils::WriteAuditManifest();
 
 	const double Elapsed = FPlatformTime::Seconds() - StartTime;
