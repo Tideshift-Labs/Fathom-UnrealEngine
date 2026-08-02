@@ -1,5 +1,15 @@
 # Initial Audit: FScopedSlowTask + Frame-Paced Ticker
 
+> **Superseded in part.** The `FScopedSlowTask` bulk path described below was a regression:
+> holding the game thread starves `FAssetCompilingManager::ProcessAsyncTasks`, which
+> deadlocks the audit against the engine's async asset compilation. It has been removed in
+> favour of a single tick-driven path with a status-bar progress notification. See
+> [audit-compile-deadlock.md](audit-compile-deadlock.md).
+>
+> Everything below about the game-thread constraint, why backgrounding Phase 4 is
+> impossible, why splash-screen loading does not help, and why `LoadObject` is the
+> indivisible hitch unit remains correct and is why the ticker path exists at all.
+
 How `UBlueprintAuditSubsystem` handles the post-load stale-check sweep without freezing the editor for minutes on schema bumps or first runs.
 
 ## The Problem

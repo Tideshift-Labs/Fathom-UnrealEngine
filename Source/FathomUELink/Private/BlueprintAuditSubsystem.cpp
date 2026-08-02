@@ -24,7 +24,9 @@
 #include "Editor.h"
 #include "Misc/App.h"
 #include "Misc/CoreMisc.h"
-#include "Misc/ScopedSlowTask.h"
+#include "AssetCompilingManager.h"
+#include "HAL/IConsoleManager.h"
+#include "Framework/Application/SlateApplication.h"
 
 void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
@@ -50,6 +52,14 @@ void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	StaleCheckTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
 		FTickerDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::OnStaleCheckTick));
 
+	// The audit no longer blocks the editor, so there is no modal to cancel from.
+	// This is the escape hatch for anyone who wants the remainder deferred to the
+	// next launch instead of trickling through this session.
+	CancelAuditCommand = IConsoleManager::Get().RegisterConsoleCommand(
+		TEXT("Fathom.CancelAudit"),
+		TEXT("Abandon the remaining startup audit. Unprocessed assets are re-checked on the next editor launch."),
+		FConsoleCommandDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::CancelStaleCheck));
+
 	FAuditFileUtils::WriteAuditManifest();
 
 	UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Subsystem initialized, watching for Blueprint saves."));
@@ -66,6 +76,14 @@ void UBlueprintAuditSubsystem::Deinitialize()
 
 	// 2. Remove event delegates (prevents new OnPackageSaved calls)
 	UPackage::PackageSavedWithContextEvent.RemoveAll(this);
+
+	EndProgressNotification();
+
+	if (CancelAuditCommand != nullptr)
+	{
+		IConsoleManager::Get().UnregisterConsoleObject(CancelAuditCommand);
+		CancelAuditCommand = nullptr;
+	}
 
 	if (FModuleManager::Get().IsModuleLoaded("AssetRegistry"))
 	{
@@ -647,11 +665,12 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 			return true;
 		}
 
-		// Branch on size: above threshold gets a visible cancelable dialog;
-		// below threshold uses invisible per-frame pacing.
-		StaleCheckPhase = (StaleEntries.Num() >= SlowTaskThreshold)
-			? EStaleCheckPhase::ProcessingStaleWithProgress
-			: EStaleCheckPhase::ProcessingStale;
+		if (StaleEntries.Num() >= ProgressNotificationThreshold)
+		{
+			BeginProgressNotification(StaleEntries.Num());
+		}
+
+		StaleCheckPhase = EStaleCheckPhase::ProcessingStale;
 		return true;
 	}
 
@@ -664,9 +683,17 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 			return true;
 		}
 
+		// Nor while the engine is still compiling assets. See ShouldYieldToAssetCompilation.
+		if (ShouldYieldToAssetCompilation())
+		{
+			return true;
+		}
+
 		// Pace one entry every Nth tick. LoadObject is the indivisible hitch unit;
 		// spacing keeps each individual frame freeze short and gives the editor
-		// breathing room between hitches.
+		// breathing room between hitches. Returning to the ticker between entries
+		// is also what lets the engine tick drain FAssetCompilingManager, so this
+		// pacing is load-bearing, not just cosmetic.
 		if (++TickFrameCounter < FramesPerStaleEntry)
 		{
 			return true;
@@ -676,14 +703,8 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		ProcessSingleStaleEntry(StaleEntries[StaleProcessIndex]);
 		++StaleProcessIndex;
 
-		if (++AssetsSinceGC >= GCInterval)
-		{
-			if (!IsGarbageCollecting())
-			{
-				CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-			}
-			AssetsSinceGC = 0;
-		}
+		UpdateProgressNotification();
+		MaybeCollectGarbage();
 
 		if (StaleProcessIndex >= StaleEntries.Num())
 		{
@@ -693,31 +714,10 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		return true;
 	}
 
-	case EStaleCheckPhase::ProcessingStaleWithProgress:
-	{
-		if (!WaitForEditorIdle())
-		{
-			return true;
-		}
-
-		// Run synchronously inside an FScopedSlowTask. This blocks the ticker for
-		// the duration of the bulk re-audit, but the slow task pumps Slate during
-		// EnterProgressFrame so the editor remains responsive (dialog redraws,
-		// cancel button works). Used when the stale count is large enough that
-		// invisible ticker pacing would mean minutes of mystery freezes.
-		if (!RunStaleProcessingWithProgressDialog())
-		{
-			// Stopped early because the editor started loading something. Resume
-			// from StaleProcessIndex once it settles again.
-			return true;
-		}
-
-		StaleCheckPhase = EStaleCheckPhase::Done;
-		return true;
-	}
-
 	case EStaleCheckPhase::Done:
 	{
+		EndProgressNotification();
+
 		const double Elapsed = FPlatformTime::Seconds() - StaleCheckStartTime;
 		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check complete: %d scanned, %d re-audited, %d failed in %.2fs"),
 			StaleCheckEntries.Num(), StaleReAuditedCount, StaleFailedCount, Elapsed);
@@ -979,75 +979,138 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	}
 }
 
-bool UBlueprintAuditSubsystem::RunStaleProcessingWithProgressDialog()
+bool UBlueprintAuditSubsystem::IsAssetCompilationBusy(FString& OutReason)
 {
-	const int32 Total = StaleEntries.Num();
-	if (Total == 0)
+	const int32 Remaining = FAssetCompilingManager::Get().GetNumRemainingAssets();
+	if (Remaining > 0)
 	{
+		OutReason = FString::Printf(TEXT("%d asset(s) are still compiling"), Remaining);
 		return true;
 	}
 
-	const int32 StartIndex = StaleProcessIndex;
+	OutReason.Reset();
+	return false;
+}
 
-	FScopedSlowTask SlowTask(
-		static_cast<float>(Total - StartIndex),
-		NSLOCTEXT("Fathom", "ReAuditingAssets",
-			"Fathom: Re-auditing assets after schema or content update..."));
-	SlowTask.MakeDialog(/*bShowCancelButton=*/ true);
-
-	int32 CancelledAt = INDEX_NONE;
-	for (int32 i = StartIndex; i < Total; ++i)
+bool UBlueprintAuditSubsystem::ShouldYieldToAssetCompilation()
+{
+	FString Reason;
+	if (!IsAssetCompilationBusy(Reason))
 	{
-		if (SlowTask.ShouldCancel())
-		{
-			CancelledAt = i;
-			break;
-		}
-
-		// EnterProgressFrame pumps Slate, which can itself kick off a load. If the
-		// editor stops being idle mid-dialog, stop rather than push through: the
-		// ticker resumes from StaleProcessIndex once it settles again.
-		FString Reason;
-		if (!bIdleGateBypassed && !IsSafeToLoadAssetsNow(Reason))
-		{
-			UE_LOG(LogFathomUELink, Display,
-				TEXT("Fathom: Pausing re-audit at %d/%d, %s. Resuming when the editor is idle."),
-				i, Total, *Reason);
-			EditorIdleSince = 0.0;
-			return false;
-		}
-
-		const FStaleCheckEntry& Entry = StaleEntries[i];
-		SlowTask.EnterProgressFrame(1.0f, FText::Format(
-			NSLOCTEXT("Fathom", "ReAuditingAssetFmt",
-				"Auditing {0} ({1}/{2})\n"
-				"Fathom: one-time re-audit after an audit-format update.\n"
-				"This won't run on every editor launch."),
-			FText::FromString(FPackageName::GetShortName(Entry.PackageName)),
-			FText::AsNumber(i + 1),
-			FText::AsNumber(Total)));
-
-		ProcessSingleStaleEntry(Entry);
-		StaleProcessIndex = i + 1;
-
-		if (++AssetsSinceGC >= GCInterval)
-		{
-			if (!IsGarbageCollecting())
-			{
-				CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-			}
-			AssetsSinceGC = 0;
-		}
+		CompileYieldStartTime = 0.0;
+		return false;
 	}
 
-	if (CancelledAt != INDEX_NONE)
+	const double Now = FPlatformTime::Seconds();
+	if (CompileYieldStartTime == 0.0)
 	{
-		UE_LOG(LogFathomUELink, Warning,
-			TEXT("Fathom: Re-audit cancelled by user at %d/%d. Remaining assets will be re-checked on next editor launch."),
-			CancelledAt, Total);
+		CompileYieldStartTime = Now;
 	}
 
+	// Deliberately not a permanent bypass: once the queue drains, the yield resets
+	// and we go back to giving compilation right of way.
+	if (Now - CompileYieldStartTime >= MaxCompileYieldSeconds)
+	{
+		return false;
+	}
+
+	if (Now - LastCompileLogTime >= IdleLogIntervalSeconds)
+	{
+		LastCompileLogTime = Now;
+		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Yielding to asset compilation, %s."), *Reason);
+	}
 	return true;
+}
+
+void UBlueprintAuditSubsystem::MaybeCollectGarbage()
+{
+	if (++AssetsSinceGC < GCInterval)
+	{
+		return;
+	}
+
+	// One entry every FramesPerStaleEntry ticks means GCInterval entries is only a
+	// few seconds. Without the time gate this would full-GC every few seconds for
+	// the whole run, which is intolerable now that the user can keep working.
+	const double Now = FPlatformTime::Seconds();
+	if (LastGCTime != 0.0 && (Now - LastGCTime) < MinSecondsBetweenGC)
+	{
+		return;
+	}
+
+	if (IsGarbageCollecting())
+	{
+		return;
+	}
+
+	// Drain finished compilation before collecting. FSkinnedAssetCompilingManager
+	// hooks PreGarbageCollect and calls FinishAllCompilation, which blocks the game
+	// thread on whatever is still queued; going in with a drained queue keeps that
+	// block short. Verified identical in UE 5.5 through 5.8.
+	FAssetCompilingManager::Get().ProcessAsyncTasks();
+
+	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+
+	AssetsSinceGC = 0;
+	LastGCTime = FPlatformTime::Seconds();
+}
+
+void UBlueprintAuditSubsystem::BeginProgressNotification(int32 TotalWork)
+{
+	if (bProgressNotificationActive || TotalWork <= 0 || !FSlateApplication::IsInitialized())
+	{
+		return;
+	}
+
+	AuditProgressHandle = FSlateNotificationManager::Get().StartProgressNotification(
+		NSLOCTEXT("Fathom", "ReAuditingAssets", "Fathom: re-auditing assets"),
+		TotalWork);
+	bProgressNotificationActive = true;
+}
+
+void UBlueprintAuditSubsystem::UpdateProgressNotification()
+{
+	if (!bProgressNotificationActive)
+	{
+		return;
+	}
+
+	FSlateNotificationManager::Get().UpdateProgressNotification(AuditProgressHandle, StaleProcessIndex);
+}
+
+void UBlueprintAuditSubsystem::EndProgressNotification()
+{
+	if (!bProgressNotificationActive)
+	{
+		return;
+	}
+
+	bProgressNotificationActive = false;
+
+	if (FSlateApplication::IsInitialized())
+	{
+		FSlateNotificationManager::Get().CancelProgressNotification(AuditProgressHandle);
+	}
+	AuditProgressHandle.Reset();
+}
+
+void UBlueprintAuditSubsystem::CancelStaleCheck()
+{
+	if (StaleCheckPhase != EStaleCheckPhase::ProcessingStale)
+	{
+		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: No audit in progress to cancel."));
+		return;
+	}
+
+	UE_LOG(LogFathomUELink, Warning,
+		TEXT("Fathom: Audit cancelled at %d/%d. Remaining assets will be re-checked on next editor launch."),
+		StaleProcessIndex, StaleEntries.Num());
+
+	// Jump to Done rather than tearing the ticker down here: Done writes the skip
+	// report and manifest, and everything already written stays valid because
+	// staleness is derived per asset from the stored hash.
+	StaleProcessIndex = StaleEntries.Num();
+	StaleCheckPhase = EStaleCheckPhase::Done;
 }
 
 void UBlueprintAuditSubsystem::DispatchBackgroundWrite(FBlueprintAuditData&& Data)
@@ -1262,6 +1325,29 @@ void UBlueprintAuditSubsystem::CleanupCompletedFutures()
 	{
 		return F.IsReady();
 	});
+
+	// Async(EAsyncExecution::ThreadPool) dispatches to GThreadPool, which in the
+	// editor is a wrapper over the same GLargeThreadPool that asset compilation
+	// uses (LaunchEngineLoop.cpp), and it goes in at Normal priority while
+	// compilation is demoted to Low. Uncapped, a bulk re-audit floods that pool and
+	// starves the very compilation the audit is waiting on. Verified 5.5 to 5.8.
+	//
+	// Blocking the game thread on the oldest write is acceptable: these are
+	// serialize-plus-write tasks measured in milliseconds, and the cap is only
+	// reached when writes are already falling behind.
+	while (PendingFutures.Num() >= MaxInFlightWrites)
+	{
+		if (PendingFutures[0].IsValid())
+		{
+			PendingFutures[0].Wait();
+		}
+		PendingFutures.RemoveAt(0);
+
+		PendingFutures.RemoveAll([](const TFuture<void>& F)
+		{
+			return F.IsReady();
+		});
+	}
 }
 
 void UBlueprintAuditSubsystem::SweepOrphanedAuditFilesInDir(const FString& BaseDir)

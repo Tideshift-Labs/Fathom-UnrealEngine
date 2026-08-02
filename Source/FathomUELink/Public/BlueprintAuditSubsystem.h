@@ -4,9 +4,12 @@
 #include "Async/Future.h"
 #include "Containers/Ticker.h"
 #include "EditorSubsystem.h"
+#include "Framework/Notifications/NotificationManager.h"
 #include "BlueprintAuditor.h"
 #include "Audit/AuditExtensionRegistry.h"
 #include "BlueprintAuditSubsystem.generated.h"
+
+class IConsoleObject;
 
 /** State machine phases for the startup stale check. */
 enum class EStaleCheckPhase : uint8
@@ -16,7 +19,6 @@ enum class EStaleCheckPhase : uint8
 	BuildingList,
 	BackgroundHash,
 	ProcessingStale,
-	ProcessingStaleWithProgress,
 	Done
 };
 
@@ -83,22 +85,44 @@ private:
 
 	/**
 	 * Re-audit a single stale entry on the game thread: LoadObject + Gather + dispatch
-	 * background serialize/write. Shared by the small-batch ticker path and the
-	 * FScopedSlowTask bulk path.
+	 * background serialize/write. Always called one entry per ticker callback so the
+	 * engine tick keeps running between entries.
 	 */
 	void ProcessSingleStaleEntry(const FStaleCheckEntry& Entry);
 
 	/**
-	 * Process StaleEntries from StaleProcessIndex inside an FScopedSlowTask,
-	 * showing a cancelable progress dialog. Used when the stale count is large
-	 * (e.g. schema bump or first run): one big visible operation beats minutes
-	 * of invisible per-frame stutter. Must be called on the game thread.
-	 *
-	 * Returns false if it stopped early because the editor started loading
-	 * something mid-run; StaleProcessIndex holds the resume point. Returns true
-	 * when the run finished or the user cancelled it.
+	 * Status-bar progress notification for long runs. Deliberately not an
+	 * FScopedSlowTask: a slow task holds the game thread, which starves
+	 * FAssetCompilingManager::ProcessAsyncTasks and deadlocks the audit against the
+	 * engine's own async asset compilation. See docs/learnings/audit-compile-deadlock.md.
 	 */
-	bool RunStaleProcessingWithProgressDialog();
+	void BeginProgressNotification(int32 TotalWork);
+	void UpdateProgressNotification();
+	void EndProgressNotification();
+
+	/**
+	 * True while the engine has asset compilation outstanding.
+	 *
+	 * Auditing through a compile backlog is what deadlocked the old synchronous
+	 * path, and it is slow even when it does not: every LoadObject we issue queues
+	 * more compilation, and our background writes contend for the same
+	 * GLargeThreadPool workers. Yielding until the queue drains is both safer and
+	 * faster overall.
+	 */
+	static bool IsAssetCompilationBusy(FString& OutReason);
+
+	/**
+	 * Politeness gate, evaluated every tick and never permanently bypassed.
+	 * Separate from WaitForEditorIdle because compiling is not a safety hazard, so
+	 * it must not burn (or be short-circuited by) the hard-safety give-up budget.
+	 */
+	bool ShouldYieldToAssetCompilation();
+
+	/** Count- and time-gated GC, draining the compile queue first. */
+	void MaybeCollectGarbage();
+
+	/** Abandon the remaining stale entries. Anything unprocessed is re-checked next launch. */
+	void CancelStaleCheck();
 
 	/** True while a PIE session is running. */
 	static bool IsPlayInEditorActive();
@@ -144,7 +168,11 @@ private:
 	/** Dispatch a generic write task from an extension auditor. */
 	void DispatchBackgroundWriteTask(FAuditWriteTask&& Task);
 
-	/** Remove completed futures from PendingFutures to prevent unbounded growth. */
+	/**
+	 * Remove completed futures from PendingFutures, and block until the in-flight
+	 * count is under MaxInFlightWrites. The cap keeps audit writes from saturating
+	 * the thread pool that asset compilation shares.
+	 */
 	void CleanupCompletedFutures();
 
 	// --- Ticker ---
@@ -174,6 +202,24 @@ private:
 	/** Set once we give up waiting. From then on loads proceed unconditionally. */
 	bool bIdleGateBypassed = false;
 
+	// --- Asset compilation politeness gate ---
+	/** When we started yielding to asset compilation, or 0 while it is not busy. */
+	double CompileYieldStartTime = 0.0;
+
+	/** Throttles the "yielding to asset compilation" log line. */
+	double LastCompileLogTime = 0.0;
+
+	// --- Progress notification ---
+	FProgressNotificationHandle AuditProgressHandle;
+	bool bProgressNotificationActive = false;
+
+	// --- Garbage collection pacing ---
+	/** When the last audit-driven GC ran, or 0 before the first one. */
+	double LastGCTime = 0.0;
+
+	/** Registered by Initialize, unregistered by Deinitialize. */
+	IConsoleObject* CancelAuditCommand = nullptr;
+
 	/** Phase 2: background future that computes hashes and returns stale entries. */
 	TFuture<TArray<FStaleCheckEntry>> Phase2Future;
 
@@ -186,21 +232,39 @@ private:
 
 	// --- Constants ---
 	/**
-	 * Small-batch path: process one stale entry every Nth ticker callback.
+	 * Process one stale entry every Nth ticker callback.
 	 * LoadObject<UBlueprint> is the indivisible hitch unit (~100-500ms per heavy BP);
 	 * spacing rather than batching keeps individual frame freezes short and gives
 	 * the editor breathing room between hitches.
+	 *
+	 * Returning to the ticker between entries is also what lets the engine tick run
+	 * FAssetCompilingManager::ProcessAsyncTasks, so this is a correctness
+	 * requirement and not only a smoothness one.
 	 */
 	static constexpr int32 FramesPerStaleEntry = 3;
 
 	/**
-	 * If the stale count meets or exceeds this, switch from invisible ticker pacing
-	 * to a visible FScopedSlowTask with cancel button. Below this, the per-frame
-	 * stutter is brief enough to remain invisible to most users.
+	 * If the stale count meets or exceeds this, show a status-bar progress
+	 * notification. Below it the run is short enough that a notification is more
+	 * distracting than informative.
 	 */
-	static constexpr int32 SlowTaskThreshold = 25;
+	static constexpr int32 ProgressNotificationThreshold = 25;
 
+	/**
+	 * GC is count- AND time-gated. The count alone was fine when the bulk re-audit
+	 * held the game thread and nothing else could run, but one entry every
+	 * FramesPerStaleEntry ticks means 50 entries is only a couple of seconds of
+	 * wall clock, and a full GC that often makes the editor unusable to work in.
+	 */
 	static constexpr int32 GCInterval = 50;
+	static constexpr double MinSecondsBetweenGC = 30.0;
+
+	/**
+	 * Maximum background serialize/write tasks in flight at once. These run on
+	 * GThreadPool, which the editor backs with the same GLargeThreadPool workers
+	 * asset compilation uses, so an uncapped bulk re-audit starves compilation.
+	 */
+	static constexpr int32 MaxInFlightWrites = 8;
 
 	/**
 	 * How long IsSafeToLoadAssetsNow must hold continuously before we start
@@ -220,4 +284,14 @@ private:
 
 	/** Minimum gap between "waiting for the editor" log lines. */
 	static constexpr double IdleLogIntervalSeconds = 15.0;
+
+	/**
+	 * How long to yield to asset compilation before auditing alongside it anyway.
+	 *
+	 * Unlike MaxIdleWaitSeconds this is not a permanent bypass: the gate is
+	 * re-evaluated every tick, so a project that compiles continuously still makes
+	 * audit progress, and a project that goes quiet gets the full yield again. The
+	 * cap only exists so a never-quiet project still finishes.
+	 */
+	static constexpr double MaxCompileYieldSeconds = 60.0;
 };
