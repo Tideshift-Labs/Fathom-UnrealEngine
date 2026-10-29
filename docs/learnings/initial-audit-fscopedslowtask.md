@@ -21,7 +21,7 @@ How `UBlueprintAuditSubsystem` handles the post-load stale-check sweep without f
 3. **BackgroundHash**: dispatch MD5-comparison to `EAsyncExecution::ThreadPool`. Off the game thread.
 4. **ProcessingStale**: per stale entry, `LoadObject<>` + `Gather*Data(...)` on the game thread, then dispatch markdown serialize + write to the threadpool.
 
-Phase 4 is the expensive one. On a schema bump (`AuditSchemaVersion` is encoded into the audit output directory `vN/`, so any bump invalidates every existing audit file), the stale set is **every Blueprint, DataTable, DataAsset, Material, BehaviorTree, and UserDefinedStruct in the project**. On a realistic project (e.g. AfterpartyGame / RPG_InventorySystem) this is thousands of force-loads, each triggering transitive package loads and surfacing every linker warning under the sun (`Failed to load BlueprintGeneratedClass ... as Parent`, `bSelfContext == true, but no scope supplied`, etc.).
+Phase 4 is the expensive one. On a schema bump (`AuditSchemaVersion` is encoded into the audit output directory `vN/`, so any bump invalidates every existing audit file), the stale set is **every Blueprint, DataTable, DataAsset, Material, BehaviorTree, and UserDefinedStruct in the project**. On a realistic production project this is thousands of force-loads, each triggering transitive package loads and surfacing every linker warning under the sun (`Failed to load BlueprintGeneratedClass ... as Parent`, `bSelfContext == true, but no scope supplied`, etc.).
 
 ## Hard Constraint: Gather Is Game-Thread-Only
 

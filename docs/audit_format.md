@@ -77,6 +77,28 @@ Data: 0.Prefix->1.A, 2.PlayerName->1.B, 1.ReturnValue->3.ReturnValue
 
 **Node tables** use `| Id | Type | Name | Details |` columns. The Details column contains target class, flags (pure, latent, not-native), and hardcoded default input values.
 
+**Anim graph nodes** (AnimBlueprint nodes deriving from `UAnimGraphNode_Base`, including vendor nodes) add more to the Details column, in this order:
+- Bound pins (property access, the pin "bind" dropdown): `Pin <- bind Member.Path`, with optional qualifiers `(function)`, `(promoted from <type>)`, `(only when active)`, `(context: <name>)`. A bound pin's default value is not listed.
+- Unconnected pin defaults: `Pin=Value`. A pin listed this way is exposed but neither bound nor wired, so the node uses this value.
+- Details-panel settings: fields of the node's inner `FAnimNode_*` struct that differ from the struct's defaults and are not exposed as pins, e.g. `bAllowStretching=True`.
+- Node functions: `OnInitialUpdate=Fn`, `OnBecomeRelevant=Fn`, `OnUpdate=Fn`.
+- The anim node reference tag: `Tag=Name`.
+
+Wired pins appear only in the `Data:` edge line. Properties that are not exposed and not changed from the default produce no output.
+
+Every graph containing anim nodes starts with a summary line:
+
+```
+Anim nodes: 12 (fast path 9, Blueprint-updated 3), bound pins: 5, wired pins: 20, node functions: 1
+```
+
+Wired pins exclude pose links. Blueprint-updated nodes are the ones carrying the anim compiler's "uses Blueprint to update its values" warning, which is saved with the asset. A Blueprint that has not been compiled since that warning first appeared reports 0.
+
+```markdown
+| 14 | Other | Modify Curve | pure, CurveMap <- bind FacePose.Curves, Alpha=1.000000 |
+| 15 | Other | Two Bone IK | pure, EffectorLocation <- bind GetHandTarget (function) (only when active), bAllowStretching=True, OnUpdate=UpdateHandIK |
+```
+
 **Edge one-liners**: Compact notation after each node table.
 - Exec edges: `SrcId-[PinName]->DstId`. Pin name omitted when it is "then": `0->1`.
 - Data edges: `SrcId.PinName->DstId.PinName`.
@@ -85,10 +107,11 @@ Data: 0.Prefix->1.A, 2.PlayerName->1.B, 1.ReturnValue->3.ReturnValue
 - Event graphs: `## EventGraph` (or the graph name)
 - Functions: `## Function: Name(params) -> returns`
 - Macros: `## Macro: Name`
+- Sub-graphs nest one heading level below their owner and are labelled by kind: `### Collapsed: Name`, `### State Machine: Name`, `#### State: Name`, `#### Conduit: Name`, `#### Transition: A to B` (the rule graph; a custom blend graph is `Transition: A to B (custom blend)`), and `Sub-graph: Name` for any other node that owns graphs (e.g. blend space graphs). Anim layers are function graphs.
 
 **Widget tree**: Indented list with `[var]` suffix for variable widgets and `[slot:Name]` suffix for content placed in named slots of template widgets.
 
-**Node types**: `FunctionEntry`, `FunctionResult`, `Event`, `CustomEvent`, `CallFunction`, `Branch`, `Sequence`, `VariableGet`, `VariableSet`, `MacroInstance`, `Timeline`, `Other`.
+**Node types**: `FunctionEntry`, `FunctionResult`, `Event`, `CustomEvent`, `CallFunction`, `Branch`, `Sequence`, `VariableGet`, `VariableSet`, `MacroInstance`, `Timeline`, `CollapsedNode`, `Tunnel`, `StateMachine`, `State`, `Conduit`, `Transition`, `Other`. Anim graph nodes other than state machines are `Other`.
 
 Reroute/knot nodes are skipped; edges trace through them to the real endpoints.
 

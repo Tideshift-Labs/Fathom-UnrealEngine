@@ -4,6 +4,12 @@
 #include "Audit/AuditFileUtils.h"
 #include "FathomUELinkModule.h"
 #include "AnimGraphNode_Base.h"
+#include "AnimGraphNode_StateMachineBase.h"
+#include "AnimGraphNodeBinding.h"
+#include "AnimStateConduitNode.h"
+#include "AnimStateNode.h"
+#include "AnimStateTransitionNode.h"
+#include "AnimationGraphSchema.h"
 #include "Animation/AnimNodeBase.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
@@ -183,6 +189,101 @@ namespace
 				Out.Add(MoveTemp(Entry));
 			}
 		}
+	}
+
+	/**
+	 * Collect the bound pins of an anim graph node (the pin "bind" dropdown,
+	 * i.e. property access). The binding map lives on the node's Binding
+	 * subobject, whose default class is declared in a private engine header, so
+	 * it is located by reflection: any FName -> FAnimGraphNodePropertyBinding
+	 * map on the binding object. Pre-5.1 PropertyBindings_DEPRECATED data is
+	 * migrated into Binding by UAnimGraphNode_Base::Serialize on load.
+	 */
+	void GatherAnimNodeBindings(const UAnimGraphNode_Base* AnimNode, TArray<FDefaultInputData>& Out)
+	{
+		const UAnimGraphNodeBinding* Binding = AnimNode->GetBinding();
+		if (!Binding)
+		{
+			return;
+		}
+
+		for (TFieldIterator<FMapProperty> PropIt(Binding->GetClass()); PropIt; ++PropIt)
+		{
+			const FMapProperty* MapProp = *PropIt;
+			const FStructProperty* ValueProp = CastField<FStructProperty>(MapProp->ValueProp);
+			if (!CastField<FNameProperty>(MapProp->KeyProp) || !ValueProp
+				|| ValueProp->Struct != FAnimGraphNodePropertyBinding::StaticStruct())
+			{
+				continue;
+			}
+
+			using FBindingMap = TMap<FName, FAnimGraphNodePropertyBinding>;
+			const FBindingMap& Bindings = *MapProp->ContainerPtrToValuePtr<FBindingMap>(Binding);
+			for (const TPair<FName, FAnimGraphNodePropertyBinding>& Pair : Bindings)
+			{
+				const FAnimGraphNodePropertyBinding& B = Pair.Value;
+				if (!B.bIsBound)
+				{
+					continue;
+				}
+
+				FString Source = FString::Join(B.PropertyPath, TEXT("."));
+				if (Source.IsEmpty())
+				{
+					Source = B.PathAsText.ToString();
+				}
+				if (B.Type == EAnimGraphNodePropertyBindingType::Function)
+				{
+					Source += TEXT(" (function)");
+				}
+				if (B.bIsPromotion)
+				{
+					Source += FString::Printf(TEXT(" (promoted from %s)"),
+						*FAuditFileUtils::GetVariableTypeString(B.PromotedPinType));
+				}
+				if (B.bOnlyUpdateWhenActive)
+				{
+					Source += TEXT(" (only when active)");
+				}
+				if (!B.CompiledContext.IsEmpty())
+				{
+					Source += FString::Printf(TEXT(" (context: %s)"), *B.CompiledContext.ToString());
+				}
+				Source.ReplaceInline(TEXT("|"), TEXT("\\|"));
+
+				FDefaultInputData Entry;
+				Entry.Name = Pair.Key.ToString();
+				Entry.Value = MoveTemp(Source);
+				Out.Add(MoveTemp(Entry));
+			}
+		}
+	}
+
+	/** Collect the node functions (OnInitialUpdate / OnBecomeRelevant / OnUpdate) of an anim graph node. */
+	void GatherAnimNodeFunctions(const UAnimGraphNode_Base* AnimNode, TArray<FDefaultInputData>& Out)
+	{
+		const auto Add = [&Out](const TCHAR* Label, const FMemberReference& Ref)
+		{
+			const FName FunctionName = Ref.GetMemberName();
+			if (!FunctionName.IsNone())
+			{
+				Out.Add({ Label, FunctionName.ToString() });
+			}
+		};
+		Add(TEXT("OnInitialUpdate"), AnimNode->InitialUpdateFunction);
+		Add(TEXT("OnBecomeRelevant"), AnimNode->BecomeRelevantFunction);
+		Add(TEXT("OnUpdate"), AnimNode->UpdateFunction);
+	}
+
+	/** Heading label for a sub-graph, from the node that owns it. */
+	FString GetSubGraphKind(const UEdGraphNode* Owner)
+	{
+		if (Cast<UK2Node_Composite>(Owner)) return TEXT("Collapsed");
+		if (Cast<UAnimGraphNode_StateMachineBase>(Owner)) return TEXT("State Machine");
+		if (Cast<UAnimStateNode>(Owner)) return TEXT("State");
+		if (Cast<UAnimStateConduitNode>(Owner)) return TEXT("Conduit");
+		if (Cast<UAnimStateTransitionNode>(Owner)) return TEXT("Transition");
+		return TEXT("Sub-graph");
 	}
 
 	/** Strip SKEL_ prefix and _C suffix from class names. */
@@ -558,25 +659,84 @@ FGraphAuditData FBlueprintGraphAuditor::GatherGraphData(const UEdGraph* Graph)
 			NodeData.Name = Node->GetNodeTitle(ENodeTitleType::ListView).ToString();
 		}
 		// Check Composite before Tunnel (UK2Node_Composite inherits from UK2Node_Tunnel)
-		else if (const UK2Node_Composite* CompositeNode = Cast<UK2Node_Composite>(Node))
+		else if (Cast<UK2Node_Composite>(Node))
 		{
 			NodeData.Type = TEXT("CollapsedNode");
 			NodeData.Name = Node->GetNodeTitle(ENodeTitleType::ListView).ToString();
-
-			if (UEdGraph* BoundGraph = CompositeNode->BoundGraph)
-			{
-				CollectedSubGraphs.Add(GatherGraphData(BoundGraph));
-			}
 		}
 		else if (Cast<UK2Node_Tunnel>(Node))
 		{
 			NodeData.Type = TEXT("Tunnel");
 			NodeData.Name = Node->GetNodeTitle(ENodeTitleType::ListView).ToString();
 		}
+		else if (Cast<UAnimGraphNode_StateMachineBase>(Node))
+		{
+			NodeData.Type = TEXT("StateMachine");
+			NodeData.Name = Node->GetNodeTitle(ENodeTitleType::ListView).ToString();
+		}
+		else if (Cast<UAnimStateNode>(Node))
+		{
+			NodeData.Type = TEXT("State");
+			NodeData.Name = Node->GetNodeTitle(ENodeTitleType::ListView).ToString();
+		}
+		else if (Cast<UAnimStateConduitNode>(Node))
+		{
+			NodeData.Type = TEXT("Conduit");
+			NodeData.Name = Node->GetNodeTitle(ENodeTitleType::ListView).ToString();
+		}
+		else if (Cast<UAnimStateTransitionNode>(Node))
+		{
+			NodeData.Type = TEXT("Transition");
+			NodeData.Name = Node->GetNodeTitle(ENodeTitleType::ListView).ToString();
+		}
 		else
 		{
 			NodeData.Type = TEXT("Other");
 			NodeData.Name = Node->GetNodeTitle(ENodeTitleType::ListView).ToString();
+		}
+
+		// Sub-graphs owned by this node: collapsed graphs, state machines, states,
+		// conduits, transition rules, blend space graphs
+		for (UEdGraph* SubGraph : Node->GetSubGraphs())
+		{
+			if (!SubGraph) continue;
+			FGraphAuditData SubData = GatherGraphData(SubGraph);
+			SubData.Kind = GetSubGraphKind(Node);
+			if (const UAnimStateTransitionNode* Transition = Cast<UAnimStateTransitionNode>(Node))
+			{
+				// Transition graphs have generic names; "A to B" identifies them
+				SubData.Name = SubGraph == Transition->GetCustomTransitionGraph()
+					? NodeData.Name + TEXT(" (custom blend)")
+					: NodeData.Name;
+			}
+			CollectedSubGraphs.Add(MoveTemp(SubData));
+		}
+
+		// Anim graph node data that is not on pins: Details-panel settings,
+		// pin bindings, node functions, tag
+		TSet<FName> BoundPins;
+		if (const UAnimGraphNode_Base* AnimNode = Cast<UAnimGraphNode_Base>(Node))
+		{
+			NodeData.bAnimNode = true;
+			GatherAnimNodeProperties(AnimNode, NodeData.NodeProperties);
+			GatherAnimNodeBindings(AnimNode, NodeData.PinBindings);
+			GatherAnimNodeFunctions(AnimNode, NodeData.NodeFunctions);
+			if (!AnimNode->GetTag().IsNone())
+			{
+				NodeData.Tag = AnimNode->GetTag().ToString();
+			}
+			for (const FDefaultInputData& Bound : NodeData.PinBindings)
+			{
+				BoundPins.Add(FName(*Bound.Name));
+			}
+			for (const UEdGraphPin* Pin : Node->Pins)
+			{
+				if (Pin && Pin->Direction == EGPD_Input && !Pin->bHidden && Pin->LinkedTo.Num() > 0
+					&& !UAnimationGraphSchema::IsPosePin(Pin->PinType))
+				{
+					++NodeData.WiredValuePins;
+				}
+			}
 		}
 
 		// Capture default values for unconnected input pins (all node types)
@@ -588,6 +748,8 @@ FGraphAuditData FBlueprintGraphAuditor::GatherGraphData(const UEdGraph* Graph)
 			if (Pin->LinkedTo.Num() > 0) continue;
 			if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec) continue;
 			if (Pin->PinName == UEdGraphSchema_K2::PN_Self) continue;
+			// A bound pin's default is unused; the binding is rendered instead
+			if (BoundPins.Contains(Pin->PinName)) continue;
 
 			FString DisplayValue;
 			if (!Pin->DefaultValue.IsEmpty())
@@ -610,12 +772,6 @@ FGraphAuditData FBlueprintGraphAuditor::GatherGraphData(const UEdGraph* Graph)
 				InputData.Value = MoveTemp(DisplayValue);
 				NodeData.DefaultInputs.Add(MoveTemp(InputData));
 			}
-		}
-
-		// Anim graph node settings that live only in the Details panel
-		if (const UAnimGraphNode_Base* AnimNode = Cast<UAnimGraphNode_Base>(Node))
-		{
-			GatherAnimNodeProperties(AnimNode, NodeData.NodeProperties);
 		}
 
 		// Capture compiler message if the node has one
@@ -1091,6 +1247,11 @@ namespace
 			if (!Details.IsEmpty()) Details += TEXT(", ");
 			Details += TEXT("not-native");
 		}
+		for (const FDefaultInputData& Bound : Node.PinBindings)
+		{
+			if (!Details.IsEmpty()) Details += TEXT(", ");
+			Details += FString::Printf(TEXT("%s <- bind %s"), *Bound.Name, *Bound.Value);
+		}
 		for (const FDefaultInputData& Input : Node.DefaultInputs)
 		{
 			if (!Details.IsEmpty()) Details += TEXT(", ");
@@ -1100,6 +1261,16 @@ namespace
 		{
 			if (!Details.IsEmpty()) Details += TEXT(", ");
 			Details += FString::Printf(TEXT("%s=%s"), *Prop.Name, *Prop.Value);
+		}
+		for (const FDefaultInputData& Function : Node.NodeFunctions)
+		{
+			if (!Details.IsEmpty()) Details += TEXT(", ");
+			Details += FString::Printf(TEXT("%s=%s"), *Function.Name, *Function.Value);
+		}
+		if (!Node.Tag.IsEmpty())
+		{
+			if (!Details.IsEmpty()) Details += TEXT(", ");
+			Details += FString::Printf(TEXT("Tag=%s"), *Node.Tag);
 		}
 		if (!Node.CompilerMessage.IsEmpty())
 		{
@@ -1259,14 +1430,42 @@ namespace
 			}
 			Out += TEXT("\n");
 		}
-		else if (Prefix == TEXT("Collapsed"))
-		{
-			Out += FString::Printf(TEXT("%sCollapsed: %s\n"), *H, *Data.Name);
-		}
-		else
+		else if (Prefix == TEXT("EventGraph"))
 		{
 			Out += FString::Printf(TEXT("%s%s\n"), *H, *Data.Name);
 		}
+		else
+		{
+			// Sub-graphs: "Collapsed: X", "State Machine: X", "State: X", "Transition: A to B", ...
+			Out += FString::Printf(TEXT("%s%s: %s\n"), *H, *Prefix, *Data.Name);
+		}
+	}
+
+	/**
+	 * One-line binding/perf summary for graphs containing anim nodes. Wired pins
+	 * exclude pose links. Blueprint-updated nodes are those carrying the anim
+	 * compiler's "uses Blueprint to update its values" warning (persisted on the
+	 * node); the rest of the anim nodes are on the fast path.
+	 */
+	void AppendAnimGraphSummary(FString& Out, const FGraphAuditData& Data)
+	{
+		int32 AnimNodes = 0, BoundPins = 0, WiredPins = 0, NodeFunctions = 0, BlueprintUpdated = 0;
+		for (const FNodeAuditData& Node : Data.Nodes)
+		{
+			if (!Node.bAnimNode) continue;
+			++AnimNodes;
+			BoundPins += Node.PinBindings.Num();
+			WiredPins += Node.WiredValuePins;
+			NodeFunctions += Node.NodeFunctions.Num();
+			if (Node.CompilerMessage.Contains(TEXT("uses Blueprint to update")))
+			{
+				++BlueprintUpdated;
+			}
+		}
+		if (AnimNodes == 0) return;
+		Out += FString::Printf(
+			TEXT("Anim nodes: %d (fast path %d, Blueprint-updated %d), bound pins: %d, wired pins: %d, node functions: %d\n\n"),
+			AnimNodes, AnimNodes - BlueprintUpdated, BlueprintUpdated, BoundPins, WiredPins, NodeFunctions);
 	}
 
 	FString SerializeGraphAtLevel(const FGraphAuditData& Data, const FString& Prefix, int32 HeadingLevel)
@@ -1275,6 +1474,7 @@ namespace
 		Result.Reserve(2048);
 
 		AppendGraphHeading(Result, Data, Prefix, HeadingLevel);
+		AppendAnimGraphSummary(Result, Data);
 
 		// Decide whether to partition by entry node. Functions/macros and simple
 		// single-event graphs fall back to the original flat layout.
@@ -1325,7 +1525,7 @@ namespace
 		for (const FGraphAuditData& Sub : Data.SubGraphs)
 		{
 			Result += TEXT("\n");
-			Result += SerializeGraphAtLevel(Sub, TEXT("Collapsed"), HeadingLevel + 1);
+			Result += SerializeGraphAtLevel(Sub, Sub.Kind.IsEmpty() ? FString(TEXT("Collapsed")) : Sub.Kind, HeadingLevel + 1);
 		}
 
 		return Result;

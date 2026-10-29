@@ -57,15 +57,23 @@ struct FNodeAuditData
 	FString Type;    // "FunctionEntry", "FunctionResult", "Event", "CustomEvent",
 	                 // "CallFunction", "Branch", "Sequence", "VariableGet",
 	                 // "VariableSet", "MacroInstance", "Timeline",
-	                 // "CollapsedNode", "Tunnel", "Other"
+	                 // "CollapsedNode", "Tunnel", "StateMachine", "State",
+	                 // "Conduit", "Transition", "Other"
 	FString Name;
 	FString Target;  // owning class for CallFunction (empty otherwise)
 	bool bIsNative = false;
 	bool bPure = false;
 	bool bLatent = false;
 	TArray<FDefaultInputData> DefaultInputs;
-	TArray<FDefaultInputData> NodeProperties;  // anim graph nodes: non-default, non-pin FAnimNode_* fields
 	FString CompilerMessage;  // e.g. "Error: Accessed None trying to read property Health"
+
+	// --- Anim graph nodes (UAnimGraphNode_Base) only ---
+	bool bAnimNode = false;
+	TArray<FDefaultInputData> NodeProperties;  // non-default, non-pin FAnimNode_* fields
+	TArray<FDefaultInputData> PinBindings;     // Name = pin, Value = bound path plus qualifiers
+	TArray<FDefaultInputData> NodeFunctions;   // e.g. OnUpdate=UpdateFoo
+	FString Tag;                               // anim node reference tag
+	int32 WiredValuePins = 0;                  // linked non-pose input pins
 };
 
 struct FExecEdge
@@ -96,8 +104,13 @@ struct FGraphAuditData
 	TArray<FExecEdge> ExecFlows;
 	TArray<FDataEdge> DataFlows;
 
-	// Collapsed sub-graphs (UK2Node_Composite bound graphs, can nest recursively)
+	// Sub-graphs owned by nodes (collapsed graphs, state machines, states,
+	// transitions, ...), can nest recursively
 	TArray<FGraphAuditData> SubGraphs;
+
+	// Heading label when rendered as a sub-graph: "Collapsed", "State Machine",
+	// "State", "Conduit", "Transition", "Sub-graph"
+	FString Kind;
 };
 
 struct FWidgetAuditData

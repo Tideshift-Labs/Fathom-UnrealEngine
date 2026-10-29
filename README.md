@@ -8,7 +8,7 @@ Unreal Engine keeps much of its project data in binary formats (`.uasset`) that 
 
 ## What it provides
 
-- **Blueprint Audit**: Extracts comprehensive Blueprint metadata (variables, components, graphs, timelines, widget trees, CDO overrides) into token-efficient Markdown files
+- **Blueprint Audit**: Extracts comprehensive Blueprint metadata (variables, components, graphs, timelines, widget trees, CDO overrides, AnimBlueprint state machines and anim node settings/pin bindings) into token-efficient Markdown files. See [docs/audit_format.md](docs/audit_format.md)
 - **Asset Reference Server**: HTTP API for querying asset dependencies, referencers, fuzzy search, and metadata (ports 19900-19910)
 - **On-Save Hooks**: Automatically re-audits Blueprints when saved, and cleans up audit files when assets are deleted or renamed
 - **Startup Stale Check**: Background state machine detects and re-audits stale Blueprints on editor launch without freezing the UI
