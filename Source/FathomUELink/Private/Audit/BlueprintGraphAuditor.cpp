@@ -3,6 +3,8 @@
 #include "Audit/AuditHelpers.h"
 #include "Audit/AuditFileUtils.h"
 #include "FathomUELinkModule.h"
+#include "AnimGraphNode_Base.h"
+#include "Animation/AnimNodeBase.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
 #include "Engine/Blueprint.h"
@@ -23,6 +25,7 @@
 #include "K2Node_Tunnel.h"
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_FunctionResult.h"
+#include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
 #include "WidgetBlueprint.h"
 #include "Blueprint/WidgetTree.h"
@@ -101,6 +104,85 @@ namespace
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * Collect the Details-panel settings of an anim graph node: fields of its
+	 * inner FAnimNode_* struct that differ from the struct's defaults. Fields
+	 * currently exposed as pins are skipped (pin defaults already cover them),
+	 * as are pose links and non-editable/transient internals.
+	 */
+	void GatherAnimNodeProperties(const UAnimGraphNode_Base* AnimNode, TArray<FDefaultInputData>& Out)
+	{
+		const FStructProperty* NodeProp = AnimNode->GetFNodeProperty();
+		if (!NodeProp || !NodeProp->Struct)
+		{
+			return;
+		}
+		const UScriptStruct* NodeStruct = NodeProp->Struct;
+		const void* NodeMemory = NodeProp->ContainerPtrToValuePtr<void>(AnimNode);
+
+		TSet<FName> PinnedProperties;
+		for (const FOptionalPinFromProperty& OptionalPin : AnimNode->ShowPinForProperties)
+		{
+			if (OptionalPin.bShowPin)
+			{
+				PinnedProperties.Add(OptionalPin.PropertyName);
+			}
+		}
+
+		const FStructOnScope Defaults(NodeStruct);
+
+		for (TFieldIterator<FProperty> PropIt(NodeStruct); PropIt; ++PropIt)
+		{
+			const FProperty* Prop = *PropIt;
+
+			if (!Prop->HasAnyPropertyFlags(CPF_Edit) || Prop->HasAnyPropertyFlags(CPF_Transient))
+			{
+				continue;
+			}
+			if (PinnedProperties.Contains(Prop->GetFName()))
+			{
+				continue;
+			}
+			if (const FStructProperty* StructProp = CastField<FStructProperty>(Prop))
+			{
+				if (StructProp->Struct && StructProp->Struct->IsChildOf(FPoseLinkBase::StaticStruct()))
+				{
+					continue;
+				}
+			}
+			if (FathomAuditHelpers::HasBrokenTypeMetadata(Prop))
+			{
+				continue;
+			}
+
+			for (int32 Index = 0; Index < Prop->ArrayDim; ++Index)
+			{
+				const void* ValuePtr = Prop->ContainerPtrToValuePtr<void>(NodeMemory, Index);
+				const void* DefaultPtr = Prop->ContainerPtrToValuePtr<void>(Defaults.GetStructMemory(), Index);
+				if (Prop->Identical(ValuePtr, DefaultPtr))
+				{
+					continue;
+				}
+
+				// Delta export against the default keeps struct values to the changed fields.
+				FString Exported;
+				Prop->ExportTextItem_Direct(Exported, ValuePtr, DefaultPtr, nullptr, PPF_None);
+				Exported = FathomAuditHelpers::CleanExportedValue(Exported);
+				// Rendered inside a Markdown table cell.
+				Exported.ReplaceInline(TEXT("|"), TEXT("\\|"));
+				Exported.ReplaceInline(TEXT("\r"), TEXT(""));
+				Exported.ReplaceInline(TEXT("\n"), TEXT(" "));
+
+				FDefaultInputData Entry;
+				Entry.Name = Prop->ArrayDim > 1
+					? FString::Printf(TEXT("%s[%d]"), *Prop->GetName(), Index)
+					: Prop->GetName();
+				Entry.Value = MoveTemp(Exported);
+				Out.Add(MoveTemp(Entry));
+			}
+		}
 	}
 
 	/** Strip SKEL_ prefix and _C suffix from class names. */
@@ -528,6 +610,12 @@ FGraphAuditData FBlueprintGraphAuditor::GatherGraphData(const UEdGraph* Graph)
 				InputData.Value = MoveTemp(DisplayValue);
 				NodeData.DefaultInputs.Add(MoveTemp(InputData));
 			}
+		}
+
+		// Anim graph node settings that live only in the Details panel
+		if (const UAnimGraphNode_Base* AnimNode = Cast<UAnimGraphNode_Base>(Node))
+		{
+			GatherAnimNodeProperties(AnimNode, NodeData.NodeProperties);
 		}
 
 		// Capture compiler message if the node has one
@@ -1007,6 +1095,11 @@ namespace
 		{
 			if (!Details.IsEmpty()) Details += TEXT(", ");
 			Details += FString::Printf(TEXT("%s=%s"), *Input.Name, *Input.Value);
+		}
+		for (const FDefaultInputData& Prop : Node.NodeProperties)
+		{
+			if (!Details.IsEmpty()) Details += TEXT(", ");
+			Details += FString::Printf(TEXT("%s=%s"), *Prop.Name, *Prop.Value);
 		}
 		if (!Node.CompilerMessage.IsEmpty())
 		{

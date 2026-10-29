@@ -21,6 +21,7 @@ public class FathomUELink : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"AIModule",
+			"AnimGraph",
 			"AssetRegistry",
 			"BlueprintGraph",
 			"ControlRig",

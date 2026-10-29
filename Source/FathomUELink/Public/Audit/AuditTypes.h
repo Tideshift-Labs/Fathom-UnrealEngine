@@ -64,6 +64,7 @@ struct FNodeAuditData
 	bool bPure = false;
 	bool bLatent = false;
 	TArray<FDefaultInputData> DefaultInputs;
+	TArray<FDefaultInputData> NodeProperties;  // anim graph nodes: non-default, non-pin FAnimNode_* fields
 	FString CompilerMessage;  // e.g. "Error: Accessed None trying to read property Health"
 };
 
