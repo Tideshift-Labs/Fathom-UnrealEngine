@@ -80,24 +80,68 @@ Data: 0.Prefix->1.A, 2.PlayerName->1.B, 1.ReturnValue->3.ReturnValue
 **Anim graph nodes** (AnimBlueprint nodes deriving from `UAnimGraphNode_Base`, including vendor nodes) add more to the Details column, in this order:
 - Bound pins (property access, the pin "bind" dropdown): `Pin <- bind Member.Path`, with optional qualifiers `(function)`, `(promoted from <type>)`, `(only when active)`, `(context: <name>)`. A bound pin's default value is not listed.
 - Unconnected pin defaults: `Pin=Value`. A pin listed this way is exposed but neither bound nor wired, so the node uses this value.
-- Details-panel settings: fields of the node's inner `FAnimNode_*` struct that differ from the struct's defaults and are not exposed as pins, e.g. `bAllowStretching=True`.
+- Node struct values: every `UPROPERTY` of the node's inner `FAnimNode_*` struct that differs from the struct's defaults, editable in the Details panel or not, e.g. `bAllowStretching=True`, `LODThreshold=1`. Excluded: fields currently exposed as pins (shown as pin defaults, bindings, or wires instead), pose links, the struct's copies of the node functions (shown as `OnX=` instead), `_DEPRECATED` fields, and transient fields (never saved).
 - Node functions: `OnInitialUpdate=Fn`, `OnBecomeRelevant=Fn`, `OnUpdate=Fn`.
 - The anim node reference tag: `Tag=Name`.
 
 Wired pins appear only in the `Data:` edge line. Properties that are not exposed and not changed from the default produce no output.
 
-Every graph containing anim nodes starts with a summary line:
+Every graph containing anim nodes starts, after any header lines (see state machines below), with a summary line:
 
 ```
 Anim nodes: 12 (fast path 9, Blueprint-updated 3), bound pins: 5, wired pins: 20, node functions: 1
 ```
 
-Wired pins exclude pose links. Blueprint-updated nodes are the ones carrying the anim compiler's "uses Blueprint to update its values" warning, which is saved with the asset. A Blueprint that has not been compiled since that warning first appeared reports 0.
+Wired pins exclude pose links. Blueprint-updated nodes are the ones carrying the anim compiler's "uses Blueprint to update its values" warning, which is saved with the asset. A Blueprint that has not been compiled since that warning first appeared reports 0. The warning is matched by its English text, so an editor running in another language also reports 0.
+
+Each Blueprint-updated node then gets a line naming the wires that keep it off the fast path. A wired pin stays on the fast path when it is fed by a member variable of the anim instance, optionally through struct breaks (`BreakVector`, `BreakRotator`, ...), a constant-index array get (`Get (a copy)`), or one boolean `Not`. This mirrors the anim compiler's check. Any other node in the chain is reported by function name, or by node title; a variable get that is impure or reads another object shows as `<Var> (not a pure self member get)`. When no wire is to blame (a warning saved before the graph last changed, a split pin left at defaults, or fast-path member access turned off in project settings) the line says `no blocking wire found`. The check reads the graph as edited, before the compiler expands it: a wire routed through a collapsed graph or macro is reported by its node title even if it expands to a plain member read, and a split output on a member variable (e.g. a Transform) is accepted although the compiler rejects the break it expands to:
+
+```
+Blueprint-updated 16 (Blend): Alpha fed by Subtract_DoubleDouble
+Blueprint-updated 22 (Sequence Player): Sequence fed by Select
+```
 
 ```markdown
 | 14 | Other | Modify Curve | pure, CurveMap <- bind FacePose.Curves, Alpha=1.000000 |
 | 15 | Other | Two Bone IK | pure, EffectorLocation <- bind GetHandTarget (function) (only when active), bAllowStretching=True, OnUpdate=UpdateHandIK |
 ```
+
+**State machines** add lines right under their sub-graph headings:
+
+```markdown
+### State Machine: Locomotion
+Entry: StartConduit (conduit, its rule graph is the entry rule)
+Conduit StartConduit order [priority]: Crouch [0] (via alias AnyState), Jog [1], Walk [2]
+
+| Id | Type | Name | Details |
+...
+
+#### State: Walk
+Settings: StateEntered=OnWalkEntered, bAlwaysResetOnEntry=True
+
+#### Transition: StartConduit to Jog
+Settings: bAutomaticRuleBasedOnSequencePlayerInState=True, AutomaticRuleTriggerTime=1.1, LogicType=Inertialization
+
+#### Transition: Walk to Jog
+Never fires: automatic rule is off, the rule result is a constant false, and no native rule is bound
+```
+
+- `Entry:` is the start target. Each conduit lists its outgoing transitions sorted by `PriorityOrder` (lower first). The list is built the way the compiler bakes it, so transitions with equal priority appear in the order the runtime evaluates them, and the first passing rule wins. Transitions leaving an alias that covers the conduit (a global alias, or one listing the conduit) are merged in and marked `(via alias X)`. Disabled transitions are left out.
+- `Settings:` on a state or transition lists every Details-panel field that differs from the class defaults. Fields are read by reflection, so the set follows the engine version. Enums use their display names, floats are short (`1.1`), and asset references (`CustomBlendCurve`, `BlendProfile`) are full object paths. Notify events (`StateEntered`, `StateLeft`, `StateFullyBlended`, `TransitionStart`, `TransitionEnd`, `TransitionInterrupt`) print the custom event name. Transitions also print `SharedRulesName` and `SharedCrossfadeName` when they use shared rules or a shared crossfade.
+- `Never fires:` marks a transition that is disabled (`Never fires: disabled`, UE 5.6+), or one whose automatic rule is off, whose rule result pin is unwired and unbound with the value false, and which has no native rule bound by the parent C++ anim instance (`AddNativeTransitionBinding`). Transitions to or from an alias are not judged on their rule, since native rules for them are keyed by the aliased states. Only transitions are checked, not conduit rules.
+- `Bidirectional:` marks a bidirectional transition. The anim compiler warns that these are unsupported and compiles the reverse end as a self-transition on the next state, taken when the rule is false. With a constant false rule the line reads `Never fires forward; the reverse self-transition passes on every update and is taken unless a higher-priority exit passes first` instead of `Never fires:`. `Settings:` leaves out `Bidirectional` and `bDisabled`, which these lines already cover.
+- Transition headings read `A to B`, or `A <-> B` when bidirectional. Parallel transitions between the same two states get their node id appended (`A to B #12`) so headings stay unique.
+- A rule graph shared by several transitions is listed once per Blueprint, even across state machines. The other transitions get their own heading with their settings and `Rule graph: shared, see Transition: A to B in Locomotion`, naming the state machine path of the transition that lists it.
+- State aliases own no graph. Their row in the state machine table is `| 7 | StateAlias | AnyMove | aliases=Jog / Walk |`, or `bGlobalAlias=True`.
+
+**Anim getters** (`GetInstanceStateWeight`, `GetRelevantAnimTimeRemaining`, `GetInstanceTransitionTimeElapsed`, ...) are typed `AnimGetter`, show the editor title, and name what they read. The machine is a path of enclosing state machines and states, outermost first:
+
+```markdown
+| 3 | AnimGetter | State Weight (Walk) | pure, fn=GetInstanceStateWeight, machine=Locomotion, state=Walk |
+| 4 | AnimGetter | Time Remaining (ratio) (Walk_Fwd) | pure, fn=GetRelevantAnimTimeRemainingFraction, asset player=Sequence Player 'Walk_Fwd' (in Locomotion > Walk) |
+```
+
+A transition getter prints `transition=A to B` instead of `state=`, and a getter on a state alias prints `alias=Name`.
 
 **Edge one-liners**: Compact notation after each node table.
 - Exec edges: `SrcId-[PinName]->DstId`. Pin name omitted when it is "then": `0->1`.
@@ -111,7 +155,7 @@ Wired pins exclude pose links. Blueprint-updated nodes are the ones carrying the
 
 **Widget tree**: Indented list with `[var]` suffix for variable widgets and `[slot:Name]` suffix for content placed in named slots of template widgets.
 
-**Node types**: `FunctionEntry`, `FunctionResult`, `Event`, `CustomEvent`, `CallFunction`, `Branch`, `Sequence`, `VariableGet`, `VariableSet`, `MacroInstance`, `Timeline`, `CollapsedNode`, `Tunnel`, `StateMachine`, `State`, `Conduit`, `Transition`, `Other`. Anim graph nodes other than state machines are `Other`.
+**Node types**: `FunctionEntry`, `FunctionResult`, `Event`, `CustomEvent`, `CallFunction`, `Branch`, `Sequence`, `VariableGet`, `VariableSet`, `MacroInstance`, `Timeline`, `CollapsedNode`, `Tunnel`, `StateMachine`, `State`, `Conduit`, `Transition`, `StateAlias`, `AnimGetter`, `Other`. Anim graph nodes other than state machines are `Other`.
 
 Reroute/knot nodes are skipped; edges trace through them to the real endpoints.
 

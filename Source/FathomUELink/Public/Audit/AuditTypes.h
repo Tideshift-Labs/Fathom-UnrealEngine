@@ -58,7 +58,7 @@ struct FNodeAuditData
 	                 // "CallFunction", "Branch", "Sequence", "VariableGet",
 	                 // "VariableSet", "MacroInstance", "Timeline",
 	                 // "CollapsedNode", "Tunnel", "StateMachine", "State",
-	                 // "Conduit", "Transition", "Other"
+	                 // "Conduit", "Transition", "StateAlias", "AnimGetter", "Other"
 	FString Name;
 	FString Target;  // owning class for CallFunction (empty otherwise)
 	bool bIsNative = false;
@@ -69,11 +69,14 @@ struct FNodeAuditData
 
 	// --- Anim graph nodes (UAnimGraphNode_Base) only ---
 	bool bAnimNode = false;
-	TArray<FDefaultInputData> NodeProperties;  // non-default, non-pin FAnimNode_* fields
+	TArray<FDefaultInputData> NodeProperties;  // non-default, non-pin FAnimNode_* fields; also
+	                                           // state alias settings and anim getter targets
 	TArray<FDefaultInputData> PinBindings;     // Name = pin, Value = bound path plus qualifiers
 	TArray<FDefaultInputData> NodeFunctions;   // e.g. OnUpdate=UpdateFoo
 	FString Tag;                               // anim node reference tag
 	int32 WiredValuePins = 0;                  // linked non-pose input pins
+	TArray<FString> FastPathBlockers;          // e.g. "Alpha fed by Subtract_DoubleDouble",
+	                                           // only for nodes with the Blueprint-usage warning
 };
 
 struct FExecEdge
@@ -111,6 +114,11 @@ struct FGraphAuditData
 	// Heading label when rendered as a sub-graph: "Collapsed", "State Machine",
 	// "State", "Conduit", "Transition", "Sub-graph"
 	FString Kind;
+
+	// Lines rendered under the heading: owner node settings (states, transitions),
+	// transition warnings (Never fires, Bidirectional), shared rule graph
+	// pointers, entry/conduit order
+	TArray<FString> HeaderLines;
 };
 
 struct FWidgetAuditData

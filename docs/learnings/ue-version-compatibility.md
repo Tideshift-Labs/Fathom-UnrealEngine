@@ -125,8 +125,11 @@ Build the plugin standalone against each engine with `RunUAT BuildPlugin`. This 
     -TargetPlatforms=Win64 -Rocket
 ```
 
-Two gotchas:
+Automation tests (`Fathom.*`) can run on any engine without a dedicated test project: copy the `-Package` output into `Plugins\FathomUELink` of a blank `.uproject` and run `UnrealEditor-Cmd <proj> -ExecCmds="Automation RunTests Fathom" -TestExit="Automation Test Queue Empty" -unattended -nullrhi -ReportExportPath=<dir>`.
 
+Gotchas:
+
+- **BuildPlugin can include engine `Internal/` headers that a real project cannot.** UBT adds a module's `Internal` include paths only for modules in the same scope or treated as engine modules (`UEBuildModule.cs`, "internal include paths"). The BuildPlugin host project passed on every engine with `#include "AnimGraphNodeBinding.h"` (in `AnimGraph/Internal`), while a game project with the plugin under `Plugins/` failed with `C1083`. Only include headers from a module's `Public` or `Classes` folder; reach anything else by reflection. After adding an engine include, also build a real project that has the plugin installed.
 - **Keep the `-Package` path short.** UBT hard-fails at 260 characters on intermediate paths, and the nested `HostProject\Plugins\FathomUELink\Intermediate\Build\...\FathomUELinkStateTree\...` layout eats most of the budget. The session scratchpad path is too long.
 - **Do not pass `-NoHostPlatform`.** Every module here is `Type: Editor`; without the host build the command reports `BUILD SUCCESSFUL` in two seconds having compiled nothing.
 
