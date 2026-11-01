@@ -247,6 +247,8 @@ bool FFathomAnimStateMachineTest::RunTest(const FString& Parameters)
 
 	UAnimStateNode* Jog = AddNode(NewObject<UAnimStateNode>(MachineGraph, NAME_None, RF_Transient));
 	Jog->BoundGraph = NewObject<UEdGraph>(Jog, TEXT("Jog"), RF_Transient);
+	// Placed nodes get a Guid on every event, set or not
+	Jog->StateLeft.Guid = FGuid::NewGuid();
 
 	const auto AddTransition = [&](UAnimStateNodeBase* From, UAnimStateNodeBase* To)
 	{
@@ -401,6 +403,17 @@ bool FFathomAnimStateMachineTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Entry target"), MachineLines.Contains(TEXT("Entry: StartConduit (conduit, its rule graph is the entry rule)")));
 	TestTrue(TEXT("Conduit order by priority, global alias merged"), MachineLines.Contains(
 		TEXT("Conduit StartConduit order [priority]: Crouch [0] (via alias AnyState), Jog [1], Walk [2]")));
+	// States list their exits too; the disabled Crouch to Jog drops out on 5.6+
+	if (DisabledProp)
+	{
+		TestTrue(TEXT("State order by priority, global alias merged"), MachineData->HeaderLines.Contains(
+			TEXT("State Crouch order [priority]: Crouch [0] (via alias AnyState), Walk [1]")));
+	}
+	else
+	{
+		TestTrue(TEXT("State order by priority, global alias merged"), MachineLines.Contains(
+			TEXT("State Crouch order [priority]: Crouch [0] (via alias AnyState), ")));
+	}
 
 	const FGraphAuditData* SharedOwner = FindSubGraph(*MachineData, TEXT("Walk to Crouch"));
 	const FGraphAuditData* SharedUser = FindSubGraph(*MachineData, TEXT("Jog to Crouch"));
@@ -418,6 +431,7 @@ bool FFathomAnimStateMachineTest::RunTest(const FString& Parameters)
 	if (TestNotNull(TEXT("Cross-machine shared rule"), CrossMachine))
 	{
 		TestEqual(TEXT("Cross-machine user has no copy"), CrossMachine->Nodes.Num(), 0);
+		TestFalse(TEXT("Single exit has no order line"), JoinLines(*CombatData).Contains(TEXT("order [priority]")));
 		TestTrue(TEXT("Cross-machine pointer"), CrossMachine->HeaderLines.Contains(
 			TEXT("Rule graph: shared, see Transition: Walk to Crouch in Locomotion")));
 	}
@@ -503,6 +517,7 @@ bool FFathomAnimStateMachineTest::RunTest(const FString& Parameters)
 	const FGraphAuditData* JogData = FindSubGraph(*MachineData, TEXT("Jog"));
 	if (TestNotNull(TEXT("Jog state"), JogData) && TestEqual(TEXT("Jog node count"), JogData->Nodes.Num(), 1))
 	{
+		TestFalse(TEXT("Unset event with a Guid is omitted"), JoinLines(*JogData).Contains(TEXT("StateLeft")));
 		const FNodeAuditData& GetterData = JogData->Nodes[0];
 		TestEqual(TEXT("Getter type"), GetterData.Type, FString(TEXT("AnimGetter")));
 		TestEqual(TEXT("Getter title"), GetterData.Name, FString(TEXT("State Weight (Walk)")));

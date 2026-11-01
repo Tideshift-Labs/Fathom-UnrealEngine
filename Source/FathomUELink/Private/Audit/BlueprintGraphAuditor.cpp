@@ -447,9 +447,15 @@ namespace
 			{
 				const FNameProperty* NotifyNameProp = FindFProperty<FNameProperty>(StructProp->Struct, TEXT("NotifyName"));
 				const FObjectPropertyBase* ProfileProp = FindFProperty<FObjectPropertyBase>(StructProp->Struct, TEXT("BlendProfile"));
-				if (NotifyNameProp && !NotifyNameProp->GetPropertyValue_InContainer(ValuePtr).IsNone())
+				if (NotifyNameProp)
 				{
-					Entry.Value = NotifyNameProp->GetPropertyValue_InContainer(ValuePtr).ToString();
+					// Unset events still differ from the CDO by their per-node Guid
+					const FName NotifyName = NotifyNameProp->GetPropertyValue_InContainer(ValuePtr);
+					if (NotifyName.IsNone())
+					{
+						continue;
+					}
+					Entry.Value = NotifyName.ToString();
 				}
 				else if (ProfileProp)
 				{
@@ -583,10 +589,11 @@ namespace
 
 	/**
 	 * Start-state resolution of a state machine: the Entry target, and the
-	 * outgoing transitions of each conduit in priority order (lower first, as
-	 * the runtime evaluates them). When several rules pass, the first wins.
-	 * Mirrors UAnimGraphNode_StateMachineBase's baking: transitions of aliases
-	 * covering the conduit are merged into its list, disabled ones are dropped.
+	 * outgoing transitions of each state or conduit with more than one exit in
+	 * priority order (lower first, as the runtime evaluates them). When several
+	 * rules pass, the first wins. Mirrors UAnimGraphNode_StateMachineBase's
+	 * baking: transitions of aliases covering the node are merged into its
+	 * list, disabled ones are dropped.
 	 */
 	void GatherStateMachineOrder(const UAnimationStateMachineGraph* MachineGraph, TArray<FString>& OutLines)
 	{
@@ -614,15 +621,16 @@ namespace
 
 		for (const UEdGraphNode* Node : MachineGraph->Nodes)
 		{
-			const UAnimStateConduitNode* Conduit = Cast<UAnimStateConduitNode>(Node);
-			if (!Conduit || !HasStatePins(Conduit))
+			const UAnimStateNodeBase* StateNode = Cast<UAnimStateNodeBase>(Node);
+			const bool bConduit = Cast<UAnimStateConduitNode>(Node) != nullptr;
+			if (!StateNode || !(bConduit || Cast<UAnimStateNode>(Node)) || !HasStatePins(StateNode))
 			{
 				continue;
 			}
 			// Same list construction as the baker, so ties in PriorityOrder come out
 			// in the runtime's order: alias lists unsorted (the alias multimap
 			// returns them newest first), then GetTransitionList appends the
-			// conduit's own and sorts the whole array
+			// node's own and sorts the whole array
 			TArray<UAnimStateTransitionNode*> Transitions;
 			TMap<const UAnimStateTransitionNode*, const UAnimStateAliasNode*> ViaAlias;
 			for (int32 AliasIndex = Aliases.Num() - 1; AliasIndex >= 0; --AliasIndex)
@@ -630,7 +638,7 @@ namespace
 				const UAnimStateAliasNode* Alias = Aliases[AliasIndex];
 				if (!HasStatePins(Alias)
 					|| (!Alias->bGlobalAlias && !Alias->GetAliasedStates().Contains(
-						TWeakObjectPtr<UAnimStateNodeBase>(const_cast<UAnimStateConduitNode*>(Conduit)))))
+						TWeakObjectPtr<UAnimStateNodeBase>(const_cast<UAnimStateNodeBase*>(StateNode)))))
 				{
 					continue;
 				}
@@ -641,9 +649,10 @@ namespace
 					ViaAlias.Add(Transitions[Index], Alias);
 				}
 			}
-			Conduit->GetTransitionList(Transitions, /*bWantSortedList=*/true);
+			StateNode->GetTransitionList(Transitions, /*bWantSortedList=*/true);
 
 			FString Order;
+			int32 ExitCount = 0;
 			for (const UAnimStateTransitionNode* Transition : Transitions)
 			{
 				if (IsTransitionDisabled(Transition) || !HasStatePins(Transition))
@@ -653,6 +662,7 @@ namespace
 				// The baker uses the next state as is, so the reverse end of a
 				// bidirectional transition shows up as a self-transition
 				const UAnimStateNodeBase* Target = Transition->GetNextState();
+				++ExitCount;
 				if (!Order.IsEmpty()) Order += TEXT(", ");
 				Order += FString::Printf(TEXT("%s [%d]"),
 					Target ? *Target->GetStateName() : TEXT("(unlinked)"), Transition->PriorityOrder);
@@ -661,9 +671,11 @@ namespace
 					Order += FString::Printf(TEXT(" (via alias %s)"), *(*Alias)->GetStateName());
 				}
 			}
-			if (!Order.IsEmpty())
+			// A single exit has no order to show
+			if (ExitCount > 1)
 			{
-				OutLines.Add(FString::Printf(TEXT("Conduit %s order [priority]: %s"), *Conduit->GetStateName(), *Order));
+				OutLines.Add(FString::Printf(TEXT("%s %s order [priority]: %s"),
+					bConduit ? TEXT("Conduit") : TEXT("State"), *StateNode->GetStateName(), *Order));
 			}
 		}
 	}
