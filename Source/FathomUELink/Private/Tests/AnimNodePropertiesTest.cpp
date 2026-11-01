@@ -89,6 +89,9 @@ bool FFathomAnimNodePropertiesTest::RunTest(const FString& Parameters)
 		// UPROPERTY(), not EditAnywhere. Compiler-written, but it stands in for any
 		// plain UPROPERTY: the gather has no per-field knowledge of bookkeeping
 		Machine->Node.StateMachineIndexInClass = 3;
+		// Machine Details-panel settings
+		Machine->Node.MaxTransitionsPerFrame = 5;
+		Machine->Node.bReinitializeOnBecomingRelevant = false;
 
 		const FStructProperty* NodeProp = Machine->GetFNodeProperty();
 		const FStructProperty* UpdateFnProp = CastField<FStructProperty>(NodeProp->Struct->FindPropertyByName(TEXT("UpdateFunction")));
@@ -105,6 +108,17 @@ bool FFathomAnimNodePropertiesTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("StateMachineIndexInClass value"), Index->Value, FString(TEXT("3")));
 		}
 		TestNull(TEXT("UpdateFunction mirror is skipped"), FindNodeProperty(MachineNode, TEXT("UpdateFunction")));
+		const FDefaultInputData* MaxTransitions = FindNodeProperty(MachineNode, TEXT("MaxTransitionsPerFrame"));
+		if (TestNotNull(TEXT("MaxTransitionsPerFrame listed"), MaxTransitions))
+		{
+			TestEqual(TEXT("MaxTransitionsPerFrame value"), MaxTransitions->Value, FString(TEXT("5")));
+		}
+		const FDefaultInputData* Reinit = FindNodeProperty(MachineNode, TEXT("bReinitializeOnBecomingRelevant"));
+		if (TestNotNull(TEXT("bReinitializeOnBecomingRelevant listed"), Reinit))
+		{
+			TestEqual(TEXT("bReinitializeOnBecomingRelevant value"), Reinit->Value, FString(TEXT("False")));
+		}
+		TestNull(TEXT("Default bSkipFirstUpdateTransition omitted"), FindNodeProperty(MachineNode, TEXT("bSkipFirstUpdateTransition")));
 	}
 
 	AnimNode->Node.bNoTwist_DEPRECATED = true;

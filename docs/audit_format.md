@@ -13,9 +13,10 @@ SourcePath: Content/UI/WBP_MainMenu.uasset
 Hash: fe020519d8ca4cf5b2e8690bd0bfabca
 
 ## Variables
-| Name | Type | Category | Editable | Replicated |
-|------|------|----------|----------|------------|
-| PlayerName | String | Default | Yes | No |
+| Name | Type | Category | Editable | Replicated | Default |
+|------|------|----------|----------|------------|---------|
+| PlayerName | String | Default | Yes | No | "Player" |
+| bShowCredits | bool | Default | Yes | No |  |
 
 ## Property Overrides
 - bAutoActivate = True
@@ -48,7 +49,7 @@ Hash: fe020519d8ca4cf5b2e8690bd0bfabca
 | 2 | Branch | Branch | |
 | 3 | CallFunction | PlayAnimation | UserWidget, not-native |
 | 4 | VariableGet | PlayerName | pure |
-| 5 | VariableSet | bIsActive | |
+| 5 | VariableSet | bIsActive | bIsActive=false |
 
 Exec: 0->2, 2-[True]->3, 2-[False]->5
 Data: 4.PlayerName->1.Object, 1.ReturnValue->2.Condition
@@ -75,11 +76,13 @@ Data: 0.Prefix->1.A, 2.PlayerName->1.B, 1.ReturnValue->3.ReturnValue
 - `/Game/Foo/Bar` writes to `<base>/Foo/Bar.md`
 - `/MyPlugin/Foo/Bar` writes to `<base>/_Plugins/MyPlugin/Foo/Bar.md`
 
+**Variables** list the Blueprint's own member variables. `Default` is the value on the generated class default object, shown only when it differs from a freshly initialized value of the type (zero, empty, or a struct's own defaults); it is blank otherwise, for every variable when the Blueprint failed to compile, and for a variable added since the last compile. `Editable` is the eye icon: instance editable, not just editable on the class defaults. Values are one line: numbers (the shortest form that reads back exactly, e.g. `0.25`, `1e-07`; exponent form from `1e+16` for doubles and `1e+09` for floats), `True`/`False`, enum display names (source text, not localized), vectors as `(X, Y, Z)` and rotators as `(Pitch, Yaw, Roll)`, object and class references as full object paths (an instanced subobject owned by the defaults as `ClassName (instanced)`), strings and text in quotes with quotes, backslashes and line breaks escaped (text uses its source string, not the localized one), instanced structs as `InnerType(Field=Value, ...)`, other structs as `(Field=Value, ...)` listing only the fields that differ from the struct's defaults (transient and deprecated fields, such as a tag container's derived parent tags, are skipped, and a value that differs only in those is left blank; a property bag lists all its fields), arrays and sets as `[a, b]`, maps as `{k: v}`. Values over 120 characters are cut and end in `...`. Inherited variables changed in this Blueprint are under Property Overrides instead.
+
 **Node tables** use `| Id | Type | Name | Details |` columns. The Details column contains target class, flags (pure, latent, not-native), and hardcoded default input values.
 
 **Anim graph nodes** (AnimBlueprint nodes deriving from `UAnimGraphNode_Base`, including vendor nodes) add more to the Details column, in this order:
 - Bound pins (property access, the pin "bind" dropdown): `Pin <- bind Member.Path`, with optional qualifiers `(function)`, `(promoted from <type>)`, `(only when active)`, `(context: <name>)`. A bound pin's default value is not listed.
-- Unconnected pin defaults: `Pin=Value`. A pin listed this way is exposed but neither bound nor wired, so the node uses this value.
+- Unconnected pin defaults: `Pin=Value`. A pin listed this way is exposed but neither bound nor wired, so the node uses this value. This covers every node type (macro instances, flow control, Select, ...). An empty literal compiles as the type's zero, so bool, integer and float pins show `false`, `0` or `0.0` for it (e.g. DoOnce `Start Closed=false`). Other pins with an empty literal (objects, structs, enums, strings) are not listed, nor are by-reference inputs, whose default the engine ignores.
 - Node struct values: every `UPROPERTY` of the node's inner `FAnimNode_*` struct that differs from the struct's defaults, editable in the Details panel or not, e.g. `bAllowStretching=True`, `LODThreshold=1`. Excluded: fields currently exposed as pins (shown as pin defaults, bindings, or wires instead), pose links, the struct's copies of the node functions (shown as `OnX=` instead), `_DEPRECATED` fields, and transient fields (never saved).
 - Node functions: `OnInitialUpdate=Fn`, `OnBecomeRelevant=Fn`, `OnUpdate=Fn`.
 - The anim node reference tag: `Tag=Name`.
@@ -105,6 +108,8 @@ Blueprint-updated 22 (Sequence Player): Sequence fed by Select
 | 14 | Other | Modify Curve | pure, CurveMap <- bind FacePose.Curves, Alpha=1.000000 |
 | 15 | Other | Two Bone IK | pure, EffectorLocation <- bind GetHandTarget (function) (only when active), bAllowStretching=True, OnUpdate=UpdateHandIK |
 ```
+
+The state machine node row in its parent graph lists non-default machine settings like any anim node, e.g. `MaxTransitionsPerFrame=5`, `bReinitializeOnBecomingRelevant=False`, `bSkipFirstUpdateTransition=False`, `bAllowConduitEntryStates=True`.
 
 **State machines** add lines right under their sub-graph headings:
 
@@ -150,7 +155,7 @@ A transition getter prints `transition=A to B` instead of `state=`, and a getter
 
 **Graph headings**:
 - Event graphs: `## EventGraph` (or the graph name)
-- Functions: `## Function: Name(params) -> returns`
+- Functions: `## Function: Name(params) -> returns`. Interface functions implemented as graphs (those that cannot be events because they have outputs or are const or thread-safe, and anim layers) follow the Blueprint's own functions, with an `Interface: <InterfaceClass>` line under the heading. Other interface functions are events in the event graph.
 - Macros: `## Macro: Name`
 - Sub-graphs nest one heading level below their owner and are labelled by kind: `### Collapsed: Name`, `### State Machine: Name`, `#### State: Name`, `#### Conduit: Name`, `#### Transition: A to B` (the rule graph; a custom blend graph is `Transition: A to B (custom blend)`), and `Sub-graph: Name` for any other node that owns graphs (e.g. blend space graphs). Anim layers are function graphs.
 

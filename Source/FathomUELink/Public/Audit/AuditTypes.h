@@ -11,6 +11,9 @@ struct FVariableAuditData
 	FString Category;
 	bool bInstanceEditable = false;
 	bool bReplicated = false;
+	// Blueprint variables only: CDO value when it differs from the type's default,
+	// one line and table-escaped
+	FString DefaultValue;
 };
 
 struct FPropertyOverrideData
