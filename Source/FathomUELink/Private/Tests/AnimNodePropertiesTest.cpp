@@ -118,7 +118,12 @@ bool FFathomAnimNodePropertiesTest::RunTest(const FString& Parameters)
 		{
 			TestEqual(TEXT("bReinitializeOnBecomingRelevant value"), Reinit->Value, FString(TEXT("False")));
 		}
-		TestNull(TEXT("Default bSkipFirstUpdateTransition omitted"), FindNodeProperty(MachineNode, TEXT("bSkipFirstUpdateTransition")));
+		// Machine settings are listed even at their defaults
+		const FDefaultInputData* SkipFirst = FindNodeProperty(MachineNode, TEXT("bSkipFirstUpdateTransition"));
+		if (TestNotNull(TEXT("Default bSkipFirstUpdateTransition listed"), SkipFirst))
+		{
+			TestEqual(TEXT("bSkipFirstUpdateTransition value"), SkipFirst->Value, FString(TEXT("True")));
+		}
 	}
 
 	AnimNode->Node.bNoTwist_DEPRECATED = true;

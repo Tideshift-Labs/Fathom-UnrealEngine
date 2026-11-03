@@ -1,10 +1,10 @@
 #pragma once
 
 // Compatibility header: detect the correct ControlRig Blueprint header.
-// - UE 5.6:  ControlRigBlueprint.h
-// - UE 5.5:  ControlRigBlueprintLegacy.h
-// - UE 5.7+: Header removed; ControlRig-specific auditing is disabled at compile time.
-//            ControlRig assets will still be audited, just via the generic Blueprint path.
+// - UE 5.5, 5.6: ControlRigBlueprint.h
+// - UE 5.7+:     ControlRigBlueprintLegacy.h (UControlRigBlueprint is still a UBlueprint)
+// Without either, ControlRig-specific auditing is compiled out and ControlRig
+// assets are audited through the generic Blueprint path.
 
 #if __has_include("ControlRigBlueprint.h")
 	#include "ControlRigBlueprint.h"

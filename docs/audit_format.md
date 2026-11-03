@@ -76,7 +76,7 @@ Data: 0.Prefix->1.A, 2.PlayerName->1.B, 1.ReturnValue->3.ReturnValue
 - `/Game/Foo/Bar` writes to `<base>/Foo/Bar.md`
 - `/MyPlugin/Foo/Bar` writes to `<base>/_Plugins/MyPlugin/Foo/Bar.md`
 
-**Variables** list the Blueprint's own member variables. `Default` is the value on the generated class default object, shown only when it differs from a freshly initialized value of the type (zero, empty, or a struct's own defaults); it is blank otherwise, for every variable when the Blueprint failed to compile, and for a variable added since the last compile. `Editable` is the eye icon: instance editable, not just editable on the class defaults. Values are one line: numbers (the shortest form that reads back exactly, e.g. `0.25`, `1e-07`; exponent form from `1e+16` for doubles and `1e+09` for floats), `True`/`False`, enum display names (source text, not localized), vectors as `(X, Y, Z)` and rotators as `(Pitch, Yaw, Roll)`, object and class references as full object paths (an instanced subobject owned by the defaults as `ClassName (instanced)`), strings and text in quotes with quotes, backslashes and line breaks escaped (text uses its source string, not the localized one), instanced structs as `InnerType(Field=Value, ...)`, other structs as `(Field=Value, ...)` listing only the fields that differ from the struct's defaults (transient and deprecated fields, such as a tag container's derived parent tags, are skipped, and a value that differs only in those is left blank; a property bag lists all its fields), arrays and sets as `[a, b]`, maps as `{k: v}`. Values over 120 characters are cut and end in `...`. Inherited variables changed in this Blueprint are under Property Overrides instead.
+**Variables** list the Blueprint's own member variables. `Default` is the value on the generated class default object, shown only when it differs from a freshly initialized value of the type (zero, empty, or a struct's own defaults); it is blank otherwise, for every variable when the Blueprint failed to compile, and for a variable added since the last compile. `Editable` is the eye icon: instance editable, not just editable on the class defaults. Values are one line: numbers (the shortest form that reads back exactly, e.g. `0.25`, `1e-07`; exponent form from `1e+16` for doubles and `1e+09` for floats), `True`/`False`, enum display names (source text, not localized), vectors as `(X, Y, Z)`, rotators as `(Pitch, Yaw, Roll)` and quaternions as `(X, Y, Z, W)`, object and class references as full object paths (an instanced subobject owned by the defaults as `ClassName (instanced)`), strings and text in quotes with quotes, backslashes and line breaks escaped (text uses its source string, not the localized one), instanced structs as `InnerType(Field=Value, ...)`, other structs as `(Field=Value, ...)` listing only the fields that differ from the struct's defaults (transient and deprecated fields, such as a tag container's derived parent tags, are skipped, and a value that differs only in those is left blank; a property bag lists all its fields), arrays and sets as `[a, b]`, maps as `{k: v}`. Values over 120 characters are cut and end in `...`. Inherited variables changed in this Blueprint are under Property Overrides instead.
 
 **Node tables** use `| Id | Type | Name | Details |` columns. The Details column contains target class, flags (pure, latent, not-native), and hardcoded default input values.
 
@@ -109,7 +109,7 @@ Blueprint-updated 22 (Sequence Player): Sequence fed by Select
 | 15 | Other | Two Bone IK | pure, EffectorLocation <- bind GetHandTarget (function) (only when active), bAllowStretching=True, OnUpdate=UpdateHandIK |
 ```
 
-The state machine node row in its parent graph lists non-default machine settings like any anim node, e.g. `MaxTransitionsPerFrame=5`, `bReinitializeOnBecomingRelevant=False`, `bSkipFirstUpdateTransition=False`, `bAllowConduitEntryStates=True`.
+The state machine node row in its parent graph always lists the machine's Details-panel settings, defaults included, e.g. `MaxTransitionsPerFrame=3, MaxTransitionsRequests=32, bSkipFirstUpdateTransition=True, bReinitializeOnBecomingRelevant=True, bCreateNotifyMetaData=True, bAllowConduitEntryStates=False`. `bReinitializeOnBecomingRelevant=True` sends the machine back to its entry state whenever it becomes relevant again, an exit from the current state that no transition shows.
 
 **State machines** add lines right under their sub-graph headings:
 
@@ -180,3 +180,59 @@ Reroute/knot nodes are skipped; edges trace through them to the real endpoints.
 ```
 
 Non-instanced object references (regular `UTexture2D*`, asset refs, etc.) keep the existing behavior of emitting just the asset name.
+
+## Control Rig
+
+Control Rig Blueprints (`Type: ControlRig`) use their own layout:
+
+```markdown
+## Variables
+| Name | Type | Public | Default |
+|------|------|--------|---------|
+| Reach | double | Yes | 0.5 |
+
+## Hierarchy
+
+### Controls
+| Name | Parent | Type | Animation Type | Animatable | Initial | Min | Max |
+|------|--------|------|----------------|------------|---------|-----|-----|
+| CurlAll | Bone 'hand_l' | Float | AnimationChannel | Yes | 0.0 | 0.0 | 1.0 |
+
+### Bones
+| Name | Parent |
+|------|--------|
+| root | (root) |
+| pelvis | root |
+
+## Graph: RigVMModel
+(root graph)
+
+### Nodes
+| Id | Type | Name | Details |
+|----|------|------|---------|
+| 0 | Unit | RigUnit_BeginExecution | /Script/ControlRig.RigUnit_BeginExecution, event Forwards Solve, mutable |
+| 1 | Unit | SetControlFloat | /Script/ControlRig.RigUnit_SetControlFloat, mutable, runs on Forwards Solve, Control=index_curl_l, Weight=1.0, FloatValue=0.5 |
+| 2 | FunctionRef | CurlFinger | mutable, calls CurlFinger (local), runs on Forwards Solve, CurlControl=index_curl_l |
+| 3 | Unit | Remap | /Script/RigVM.RigVMFunction_MathDoubleRemap, pure, SourceMinimum=0.0, SourceMaximum=1.0, TargetMinimum=0.0, TargetMaximum=90.0, bClamp=True |
+
+## Function: CurlFinger
+Access: Public
+Call sites (2): RigVMModel: CurlFinger, RigVMModel: CurlFinger_1
+
+### Inputs
+- CurlControl (FName) = None
+- Rotation (FVector) = (0.0, 0.0, 0.0)
+```
+
+**Variables**: `Public` is `Yes` for a variable the AnimGraph Control Rig node can expose as an input pin, `Read-only` for a public read-only one, `No` otherwise. `Default` follows the Blueprint Variables table.
+
+**Hierarchy** lists the bones, nulls and controls of the rig's saved hierarchy, as the Rig Hierarchy panel shows it before Construction runs; elements the Construction event spawns are not in it, nor are curves, sockets or connectors. Each element shows its first parent only. Parents are `Type 'Name'`, except a bone's parent bone, which is a plain name. Empty sections are left out. Controls with `Animatable` set (animation controls and channels) can be exposed as pins on the AnimGraph Control Rig node. `Initial` is the control's initial value (rotators `(Pitch, Yaw, Roll)`, enum-backed integers by enum name); `Min` and `Max` list only the channels whose limit is enabled, by name for multi-channel types, e.g. `(X=-10.0, Z=0.0)`. Transform values are `(Translation=(X, Y, Z), Rotation=(Pitch, Yaw, Roll), Scale=(X, Y, Z))`, with the rotation's Euler angles as the Details panel shows them. Values within 1e-6 of zero print as `0.0`, hiding float noise from rotation round trips.
+
+**Graphs** are the root graph(s) (`## Graph:`), collapsed nodes (`## Collapsed: Path`, the node path through any enclosing collapsed nodes, e.g. `Outer\|Inner` with the `|` escaped; the internal graphs of nodes with added inputs or outputs, such as a 3-input Add or a 5-output Sequence, are not listed; those nodes are listed as their unit) and the local function library's functions (`## Function: Name`). A function lists its access specifier, description, category and keywords (when set), its call sites in this asset as `Graph: Node`, and its inputs and outputs with their default values (an output's only when its return pin is unwired).
+
+**Node Details** add, after the struct path and flags:
+- `event Name` on event nodes (`Construction`, `Forwards Solve`, `Backwards Solve`, or a custom event name).
+- `calls Name (local)` or `calls Name (from /Game/Path/Asset)` on function references, and `get Name` / `set Name` on variable nodes.
+- `runs on Event + Event` on mutable nodes of a graph with events: the events whose execution chain reaches the node.
+- `unreachable` on a node that is neither on an execution chain (from an event, or a function's entry) nor feeding, directly or through other nodes, a node that is or the graph's return node. A mutable node off every execution chain is `unreachable` even when its outputs are wired: it never runs.
+- Unwired input values as `Pin=Value`, in pin order. Element keys are `Type 'Name'`, enums their display name (an enum pin with no stored value shows what runs: the enum's zero value, or for a struct member the struct's default), reals in their shortest form, structs `(Field=Value, ...)` over the fields that differ from the struct's defaults (`()` for a struct at its defaults, such as an identity transform), arrays `[a, b]`. When only part of a pin is wired (a struct member or array element), the unwired parts are listed by path, e.g. `Rotations.0.Weight=1.0`. Constant (`Visible`) pins are included, unresolved template (wildcard) pins are not, and a partly wired pin lists at most 8 unwired sub-pins, then `Path.*=...`. Edges include wires from struct members of split output pins.

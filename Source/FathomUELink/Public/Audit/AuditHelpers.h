@@ -4,6 +4,8 @@
 #include "Audit/AuditTypes.h"
 
 class FProperty;
+class UEnum;
+class UScriptStruct;
 
 /**
  * Helpers shared across multiple domain auditors. Exported so optional
@@ -59,6 +61,45 @@ namespace FathomAuditHelpers
 	 * the block under their parent bullet.
 	 */
 	FATHOMUELINK_API FString FormatPropertyValue(const FProperty* Prop, const void* ValuePtr, int32 IndentDepth = 0);
+
+	/** Length cap for one-line values in table cells (see TruncateValue). */
+	constexpr int32 MaxShortValueLen = 120;
+
+	/** Escape a value rendered inside a Markdown table cell or a one-line list. */
+	FATHOMUELINK_API FString EscapeCell(FString Value);
+
+	/** True when a value equals a freshly initialized one of its type (zero, or a struct's own defaults). */
+	FATHOMUELINK_API bool IsTypeDefault(const FProperty* Prop, const void* ValuePtr);
+
+	/** Cut to MaxShortValueLen, ending in "...". */
+	FATHOMUELINK_API FString TruncateValue(FString Value);
+
+	/**
+	 * Shortest text that reads back as the same value (1.1, not 1.100000;
+	 * 1e-07 is kept rather than rounded to 0), with ".0" on whole numbers.
+	 */
+	FATHOMUELINK_API FString FormatReal(double Value, bool bSinglePrecision);
+
+	/** Display name, falling back to the entry name and then the number for values not in the enum. */
+	FATHOMUELINK_API FString FormatEnumValue(const UEnum* Enum, int64 Value);
+
+	/** Quoted, with quotes, backslashes and line breaks escaped so the value stays on one line. */
+	FATHOMUELINK_API FString QuoteString(const FString& Value);
+
+	/**
+	 * One-line value for a table cell: numbers, True/False, enum display names,
+	 * vectors and rotators as tuples, object refs as paths, strings quoted,
+	 * structs as (Field=Value, ...), containers as [a, b] and {k: v}. Not
+	 * truncated; see TruncateValue.
+	 */
+	FATHOMUELINK_API FString FormatShortValue(const FProperty* Prop, const void* ValuePtr);
+
+	/**
+	 * (Field=Value, ...) over the fields that differ from the struct's own
+	 * defaults. Vectors, rotators and quaternions are tuples; instanced
+	 * structs print their inner type, property bags all their fields.
+	 */
+	FATHOMUELINK_API FString FormatShortStruct(const UScriptStruct* Struct, const void* StructPtr);
 
 	/** Rendering style for SerializePropertyOverridesToMarkdown. */
 	struct FPropertyRenderStyle

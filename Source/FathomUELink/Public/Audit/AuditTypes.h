@@ -11,8 +11,10 @@ struct FVariableAuditData
 	FString Category;
 	bool bInstanceEditable = false;
 	bool bReplicated = false;
-	// Blueprint variables only: CDO value when it differs from the type's default,
-	// one line and table-escaped
+	// Control Rig variables only: public but read-only (no AnimGraph input pin)
+	bool bReadOnly = false;
+	// Blueprint and Control Rig variables: CDO value when it differs from the
+	// type's default, one line and table-escaped
 	FString DefaultValue;
 };
 
@@ -52,6 +54,8 @@ struct FGraphParamData
 {
 	FString Name;
 	FString Type;
+	// Control Rig function arguments only: one-line default value
+	FString DefaultValue;
 };
 
 struct FNodeAuditData
@@ -195,14 +199,6 @@ struct FUserDefinedStructAuditData
 
 // --- ControlRig audit data ---
 
-struct FRigVMPinAuditData
-{
-	FString Name;
-	FString CPPType;       // "float", "FVector", "FRigElementKey"
-	FString Direction;     // "Input", "Output", "IO", "Hidden"
-	FString DefaultValue;
-};
-
 struct FRigVMNodeAuditData
 {
 	int32 Id = 0;
@@ -214,7 +210,16 @@ struct FRigVMNodeAuditData
 	bool bIsMutable = false;
 	bool bIsPure = false;
 	bool bIsEvent = false;
-	TArray<FRigVMPinAuditData> Pins;
+	FString EventName;     // for event nodes: "Forwards Solve", "Construction", ...
+	// Unwired input values, Pin=Value, one line and table-escaped
+	TArray<FDefaultInputData> PinLiterals;
+	// FunctionRef nodes: "calls Name (local)" or "calls Name (from /Game/Path/Asset)";
+	// Variable nodes: "get Name" or "set Name"
+	FString Target;
+	// Events whose execution reaches the node (root graph, mutable nodes)
+	TArray<FString> RunsOn;
+	// Neither on an execution chain nor feeding a node that is
+	bool bUnreachable = false;
 };
 
 struct FRigVMEdgeAuditData
@@ -228,11 +233,38 @@ struct FRigVMEdgeAuditData
 struct FRigVMGraphAuditData
 {
 	FString Name;
+	// "Graph", "Function" (function library entry) or "Collapsed"
+	FString Kind = TEXT("Graph");
 	bool bIsRootGraph = false;
+	// Functions only
+	bool bIsPublic = false;
+	FString Description;
+	FString Category;
+	FString Keywords;
+	// Functions only: "Graph: Node" for each reference in this asset
+	TArray<FString> CallSites;
 	TArray<FGraphParamData> Inputs;
 	TArray<FGraphParamData> Outputs;
 	TArray<FRigVMNodeAuditData> Nodes;
 	TArray<FRigVMEdgeAuditData> Edges;
+};
+
+struct FRigElementAuditData
+{
+	FString Name;
+	FString Parent;        // "" for a root; "Type 'Name'", or a plain name for a bone's parent bone
+};
+
+struct FRigControlAuditData
+{
+	FString Name;
+	FString Parent;
+	FString ControlType;   // "Float", "Transform", ...
+	FString AnimationType; // "AnimationControl", "AnimationChannel", "ProxyControl", "VisualCue"
+	bool bAnimatable = false;
+	FString InitialValue;
+	FString Minimum;       // enabled limit channels only
+	FString Maximum;
 };
 
 struct FControlRigAuditData
@@ -245,6 +277,9 @@ struct FControlRigAuditData
 	FString OutputPath;
 
 	TArray<FVariableAuditData> Variables;
+	TArray<FRigElementAuditData> Bones;
+	TArray<FRigElementAuditData> Nulls;
+	TArray<FRigControlAuditData> Controls;
 	TArray<FRigVMGraphAuditData> Graphs;
 };
 

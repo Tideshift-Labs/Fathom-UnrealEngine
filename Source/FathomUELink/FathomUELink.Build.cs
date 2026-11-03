@@ -28,6 +28,7 @@ public class FathomUELink : ModuleRules
 			"ControlRigDeveloper",
 			"Json",
 			"Projects",
+			"RigVM",
 			"RigVMDeveloper",
 			"UMG",
 			"UMGEditor",
