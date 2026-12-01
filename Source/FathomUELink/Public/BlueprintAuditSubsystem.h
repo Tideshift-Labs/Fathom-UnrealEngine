@@ -10,6 +10,7 @@
 #include "BlueprintAuditSubsystem.generated.h"
 
 class IConsoleObject;
+struct FAuditWriteState;
 
 /** State machine phases for the startup stale check. */
 enum class EStaleCheckPhase : uint8
@@ -43,6 +44,9 @@ struct FStaleCheckEntry
 	FString SourcePath;
 	FString AuditPath;
 	EAuditAssetType AssetType = EAuditAssetType::Blueprint;
+
+	/** Set by Phase 2: the source hash this entry was found stale against. */
+	FString CurrentHash;
 };
 
 /**
@@ -162,20 +166,13 @@ private:
 	void SweepOrphanedAuditFilesInDir(const FString& BaseDir);
 
 	/**
-	 * Dispatch serialization + file write to a background thread.
+	 * Serialize and write on a worker, through the verified write: a newer
+	 * dispatch for the same package supersedes this one, a non-empty
+	 * ExpectedHash must match the serialized Hash: line, and with
+	 * a non-empty StatSourcePath that file must be unchanged since dispatch.
 	 * Shared by OnPackageSaved and stale check Phase 3.
-	 * Takes ownership of Data by move.
 	 */
-	void DispatchBackgroundWrite(FBlueprintAuditData&& Data);
-	void DispatchBackgroundWrite(FDataTableAuditData&& Data);
-	void DispatchBackgroundWrite(FDataAssetAuditData&& Data);
-	void DispatchBackgroundWrite(FUserDefinedStructAuditData&& Data);
-	void DispatchBackgroundWrite(FControlRigAuditData&& Data);
-	void DispatchBackgroundWrite(FMaterialAuditData&& Data);
-	void DispatchBackgroundWrite(FBehaviorTreeAuditData&& Data);
-
-	/** Dispatch a generic write task from an extension auditor. */
-	void DispatchBackgroundWriteTask(FAuditWriteTask&& Task);
+	void DispatchWrite(FAuditWriteTask&& Task, const FString& ExpectedHash, const FString& StatSourcePath);
 
 	/**
 	 * Remove completed futures from PendingFutures, and block until the in-flight
@@ -194,6 +191,9 @@ private:
 	int32 StaleProcessIndex = 0;
 	int32 StaleReAuditedCount = 0;
 	int32 StaleFailedCount = 0;
+
+	/** Stale entries left for an on-save audit: saved during the run, or unsaved changes. */
+	int32 StaleSkippedCount = 0;
 	int32 AssetsSinceGC = 0;
 	int32 TickFrameCounter = 0;
 	double StaleCheckStartTime = 0.0;
@@ -238,9 +238,11 @@ private:
 	// --- Background write tracking ---
 	TArray<TFuture<void>> PendingFutures;
 
-	// --- In-flight dedup ---
-	FCriticalSection InFlightLock;
-	TSet<FString> InFlightPackages;
+	/** Shared with in-flight write workers. See FAuditWriteState. */
+	TSharedPtr<FAuditWriteState> WriteState;
+
+	/** Packages saved since the current run's list was built. Their on-save audit wins. */
+	TSet<FName> PackagesSavedDuringRun;
 
 	// --- Constants ---
 	/**

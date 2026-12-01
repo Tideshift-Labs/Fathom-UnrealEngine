@@ -6,19 +6,22 @@ struct FStaleCheckEntry;
 class IAssetRegistry;
 
 /**
- * A background write task produced by an extension auditor.
+ * A background write task.
  *
- * The extension gathers data on the game thread and captures it into the
- * Execute closure, which the subsystem dispatches to the thread pool for
- * serialization and file write.
+ * The auditor gathers data on the game thread and captures it into the
+ * Serialize closure. The subsystem runs Serialize on the thread pool and writes
+ * the result to OutputPath through its verified, atomic write.
  */
 struct FATHOMUELINK_API FAuditWriteTask
 {
-	/** Package name for in-flight dedup (e.g. "/Game/AI/ST_Enemy"). */
-	FString PackageName;
+	/** Package the audit belongs to (e.g. "/Game/AI/ST_Enemy"). A newer task for the same package supersedes older ones. */
+	FName PackageName;
 
-	/** Closure that serializes gathered data and writes the audit file. Runs on a worker thread. */
-	TFunction<void()> Execute;
+	/** Audit file to write. */
+	FString OutputPath;
+
+	/** Serializes the gathered data to the audit Markdown. Runs on a worker thread. */
+	TFunction<FString()> Serialize;
 };
 
 /**
@@ -51,8 +54,8 @@ struct FATHOMUELINK_API FAuditExtensionRegistry
 
 		/**
 		 * On-save: attempt to handle a saved object. Gather data on the game
-		 * thread and return an FAuditWriteTask whose Execute closure captures
-		 * the gathered POD for background serialization+write.
+		 * thread and return an FAuditWriteTask whose Serialize closure captures
+		 * the gathered POD for background serialization.
 		 * Return empty if the object is not handled by this extension.
 		 */
 		TFunction<TOptional<FAuditWriteTask>(UObject*)> TryAuditSavedObject;

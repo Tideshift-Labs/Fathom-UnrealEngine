@@ -21,11 +21,11 @@ namespace
 			FPCGGraphAuditData Data = FPCGGraphAuditor::GatherData(Graph);
 
 			FAuditWriteTask Task;
-			Task.PackageName = Data.PackageName;
-			Task.Execute = [MovedData = MoveTemp(Data)]()
+			Task.PackageName = FName(*Data.PackageName);
+			Task.OutputPath = Data.OutputPath;
+			Task.Serialize = [MovedData = MoveTemp(Data)]()
 			{
-				const FString Markdown = FPCGGraphAuditor::SerializeToMarkdown(MovedData);
-				FAuditFileUtils::WriteAuditFile(Markdown, MovedData.OutputPath);
+				return FPCGGraphAuditor::SerializeToMarkdown(MovedData);
 			};
 			return Task;
 		}
@@ -35,11 +35,11 @@ namespace
 			FPCGGraphInstanceAuditData Data = FPCGGraphAuditor::GatherInstanceData(Instance);
 
 			FAuditWriteTask Task;
-			Task.PackageName = Data.PackageName;
-			Task.Execute = [MovedData = MoveTemp(Data)]()
+			Task.PackageName = FName(*Data.PackageName);
+			Task.OutputPath = Data.OutputPath;
+			Task.Serialize = [MovedData = MoveTemp(Data)]()
 			{
-				const FString Markdown = FPCGGraphAuditor::SerializeInstanceToMarkdown(MovedData);
-				FAuditFileUtils::WriteAuditFile(Markdown, MovedData.OutputPath);
+				return FPCGGraphAuditor::SerializeInstanceToMarkdown(MovedData);
 			};
 			return Task;
 		}

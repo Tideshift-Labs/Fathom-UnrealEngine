@@ -14,6 +14,7 @@
 #include "Misc/PackageName.h"
 #include "Audit/AuditFileUtils.h"
 #include "Audit/AuditLoadGuard.h"
+#include "Audit/AuditWrite.h"
 #include "Audit/MaterialAuditor.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstance.h"
@@ -39,6 +40,89 @@ namespace
 		TEXT("Fathom.Audit.Debug.ForceNotIdlePeriod"),
 		0.0f,
 		TEXT("Debug: alternate the audit's idle gate between \"not idle\" and \"idle\" every N seconds. 0 disables."));
+
+	TAutoConsoleVariable<int32> CVarDebugWriteDelayMs(
+		TEXT("Fathom.Audit.Debug.WriteDelayMs"),
+		0,
+		TEXT("Debug: sleep this many milliseconds at the start of every background audit write, before serializing."));
+
+	/** Move gathered data into a write task. Serialize runs later, on a worker. */
+	template <typename TData, typename TSerializer>
+	FAuditWriteTask MakeTask(TData&& Data, TSerializer Serializer)
+	{
+		FAuditWriteTask Task;
+		Task.PackageName = FName(*Data.PackageName);
+		Task.OutputPath = Data.OutputPath;
+		Task.Serialize = [MovedData = MoveTemp(Data), Serializer]() { return Serializer(MovedData); };
+		return Task;
+	}
+
+	/**
+	 * Gather an object on the game thread into a write task, or return empty if
+	 * Fathom does not audit this kind of object. Shared by on-save and the
+	 * startup re-audit so both classify objects the same way.
+	 */
+	TOptional<FAuditWriteTask> MakeWriteTaskForObject(UObject* Object)
+	{
+#if FATHOM_HAS_CONTROLRIG_BLUEPRINT
+		if (const UControlRigBlueprint* CRBP = Cast<UControlRigBlueprint>(Object))
+		{
+			return MakeTask(FBlueprintAuditor::GatherControlRigData(CRBP),
+				[](const FControlRigAuditData& D) { return FBlueprintAuditor::SerializeControlRigToMarkdown(D); });
+		}
+#endif
+		if (const UBlueprint* BP = Cast<UBlueprint>(Object))
+		{
+			if (!FBlueprintAuditor::IsSupportedBlueprintClass(BP->GetClass()->GetClassPathName()))
+			{
+				return {};
+			}
+			return MakeTask(FBlueprintAuditor::GatherBlueprintData(BP),
+				[](const FBlueprintAuditData& D) { return FBlueprintAuditor::SerializeToMarkdown(D); });
+		}
+		if (const UDataTable* DT = Cast<UDataTable>(Object))
+		{
+			return MakeTask(FBlueprintAuditor::GatherDataTableData(DT),
+				[](const FDataTableAuditData& D) { return FBlueprintAuditor::SerializeDataTableToMarkdown(D); });
+		}
+		if (const UUserDefinedStruct* UDS = Cast<UUserDefinedStruct>(Object))
+		{
+			return MakeTask(FBlueprintAuditor::GatherUserDefinedStructData(UDS),
+				[](const FUserDefinedStructAuditData& D) { return FBlueprintAuditor::SerializeUserDefinedStructToMarkdown(D); });
+		}
+		if (const UBehaviorTree* BT = Cast<UBehaviorTree>(Object))
+		{
+			return MakeTask(FBehaviorTreeAuditor::GatherData(BT),
+				[](const FBehaviorTreeAuditData& D) { return FBehaviorTreeAuditor::SerializeToMarkdown(D); });
+		}
+		if (const UMaterialInterface* Mat = Cast<UMaterialInterface>(Object))
+		{
+			return MakeTask(FMaterialAuditor::GatherData(Mat),
+				[](const FMaterialAuditData& D) { return FMaterialAuditor::SerializeToMarkdown(D); });
+		}
+
+		// Registered extension auditors first (e.g. StateTree, which inherits UDataAsset)
+		for (const auto& Ext : FAuditExtensionRegistry::Get().GetExtensions())
+		{
+			if (Ext.TryAuditSavedObject)
+			{
+				TOptional<FAuditWriteTask> Task = Ext.TryAuditSavedObject(Object);
+				if (Task.IsSet())
+				{
+					return Task;
+				}
+			}
+		}
+
+		// Then the generic DataAsset auditor
+		if (const UDataAsset* DA = Cast<UDataAsset>(Object))
+		{
+			return MakeTask(FBlueprintAuditor::GatherDataAssetData(DA),
+				[](const FDataAssetAuditData& D) { return FBlueprintAuditor::SerializeDataAssetToMarkdown(D); });
+		}
+
+		return {};
+	}
 }
 
 void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -53,6 +137,8 @@ void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	{
 		return;
 	}
+
+	WriteState = MakeShared<FAuditWriteState>();
 
 	UPackage::PackageSavedWithContextEvent.AddUObject(this, &UBlueprintAuditSubsystem::OnPackageSaved);
 
@@ -134,6 +220,13 @@ void UBlueprintAuditSubsystem::Deinitialize()
 	if (WaitElapsed >= TimeoutSec)
 	{
 		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Shutdown timed out after %.1fs waiting for background tasks"), WaitElapsed);
+
+		// Workers hold the write state, not the subsystem, so the ones still
+		// running are safe to abandon. This makes them write nothing.
+		if (WriteState.IsValid())
+		{
+			WriteState->bShuttingDown = true;
+		}
 	}
 
 	PendingFutures.Empty();
@@ -174,158 +267,61 @@ void UBlueprintAuditSubsystem::OnPackageSaved(const FString& PackageFileName, UP
 		return;
 	}
 
-	// Walk all objects in the saved package, looking for auditable assets
-	ForEachObjectWithPackage(Package, [this](UObject* Object)
+	// One audit per package, for its primary asset. Nested objects (PCG subgraph
+	// instances, instanced DataAssets) would otherwise each write to the same
+	// audit path, and whichever finished last would win.
+	UObject* const Primary = Package->FindAssetInPackage();
+	UObject* Audited = Primary;
+	TOptional<FAuditWriteTask> Task = Primary ? MakeWriteTaskForObject(Primary) : TOptional<FAuditWriteTask>();
+
+	// No auditable primary asset: take the first auditable top-level asset.
+	if (!Task.IsSet())
 	{
-#if FATHOM_HAS_CONTROLRIG_BLUEPRINT
-		if (const UControlRigBlueprint* CRBP = Cast<UControlRigBlueprint>(Object))
+		ForEachObjectWithPackage(Package, [&Task, &Audited, Primary](UObject* Object)
 		{
-			FControlRigAuditData Data = FBlueprintAuditor::GatherControlRigData(CRBP);
-
+			if (Object != Primary && Object->IsAsset())
 			{
-				FScopeLock Lock(&InFlightLock);
-				if (InFlightPackages.Contains(Data.PackageName))
-				{
-					return true;
-				}
+				Task = MakeWriteTaskForObject(Object);
+				Audited = Object;
 			}
+			return !Task.IsSet();
+		}, /*bIncludeNestedObjects*/ false);
+	}
 
-			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Dispatching async audit for saved ControlRig %s"), *Data.Name);
-			DispatchBackgroundWrite(MoveTemp(Data));
-		}
-		else
-#endif
-		if (const UBlueprint* BP = Cast<UBlueprint>(Object))
+	// Still nothing: a map's level script Blueprint lives inside its level, and
+	// has always been audited on save. Only Blueprints, so that instanced objects
+	// on placed actors (PCG graph instances, for one) cannot take its place.
+	if (!Task.IsSet())
+	{
+		ForEachObjectWithPackage(Package, [&Task, &Audited](UObject* Object)
 		{
-			if (!FBlueprintAuditor::IsSupportedBlueprintClass(BP->GetClass()->GetClassPathName()))
+			if (Object->IsA<UBlueprint>())
 			{
-				return true; // skip unsupported Blueprint subclasses
+				Task = MakeWriteTaskForObject(Object);
+				Audited = Object;
 			}
-			FBlueprintAuditData Data = FBlueprintAuditor::GatherBlueprintData(BP);
+			return !Task.IsSet();
+		});
+	}
 
-			{
-				FScopeLock Lock(&InFlightLock);
-				if (InFlightPackages.Contains(Data.PackageName))
-				{
-					UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: %s already in-flight, skipping"), *Data.PackageName);
-					return true;
-				}
-			}
+	if (!Task.IsSet())
+	{
+		return;
+	}
 
-			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Dispatching async audit for saved Blueprint %s"), *Data.Name);
-			DispatchBackgroundWrite(MoveTemp(Data));
-		}
-		else if (const UDataTable* DT = Cast<UDataTable>(Object))
-		{
-			FDataTableAuditData Data = FBlueprintAuditor::GatherDataTableData(DT);
+	// A startup re-audit still queued for this package must not supersede this
+	// write. See ProcessSingleStaleEntry.
+	PackagesSavedDuringRun.Add(Package->GetFName());
 
-			{
-				FScopeLock Lock(&InFlightLock);
-				if (InFlightPackages.Contains(Data.PackageName))
-				{
-					return true;
-				}
-			}
+	// An async save may still be writing the file. The stat below must be the
+	// saved file's, or the write is rejected as changed.
+	if ((ObjectSaveContext.GetSaveFlags() & SAVE_Async) != 0)
+	{
+		UPackage::WaitForAsyncFileWrites();
+	}
 
-			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Dispatching async audit for saved DataTable %s"), *Data.Name);
-			DispatchBackgroundWrite(MoveTemp(Data));
-		}
-		else if (const UUserDefinedStruct* UDS = Cast<UUserDefinedStruct>(Object))
-		{
-			FUserDefinedStructAuditData Data = FBlueprintAuditor::GatherUserDefinedStructData(UDS);
-
-			{
-				FScopeLock Lock(&InFlightLock);
-				if (InFlightPackages.Contains(Data.PackageName))
-				{
-					return true;
-				}
-			}
-
-			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Dispatching async audit for saved UserDefinedStruct %s"), *Data.Name);
-			DispatchBackgroundWrite(MoveTemp(Data));
-		}
-		else if (const UBehaviorTree* BT = Cast<UBehaviorTree>(Object))
-		{
-			FBehaviorTreeAuditData Data = FBehaviorTreeAuditor::GatherData(BT);
-
-			{
-				FScopeLock Lock(&InFlightLock);
-				if (InFlightPackages.Contains(Data.PackageName))
-				{
-					return true;
-				}
-			}
-
-			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Dispatching async audit for saved BehaviorTree %s"), *Data.Name);
-			DispatchBackgroundWrite(MoveTemp(Data));
-		}
-		else if (const UMaterialInterface* Mat = Cast<UMaterialInterface>(Object))
-		{
-			FMaterialAuditData Data = FMaterialAuditor::GatherData(Mat);
-
-			{
-				FScopeLock Lock(&InFlightLock);
-				if (InFlightPackages.Contains(Data.PackageName))
-				{
-					return true;
-				}
-			}
-
-			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Dispatching async audit for saved Material %s"), *Data.Name);
-			DispatchBackgroundWrite(MoveTemp(Data));
-		}
-		else
-		{
-			// Try registered extension auditors first (e.g. StateTree, which inherits UDataAsset)
-			bool bHandledByExtension = false;
-			for (const auto& Ext : FAuditExtensionRegistry::Get().GetExtensions())
-			{
-				if (Ext.TryAuditSavedObject)
-				{
-					TOptional<FAuditWriteTask> Task = Ext.TryAuditSavedObject(Object);
-					if (Task.IsSet())
-					{
-						{
-							FScopeLock Lock(&InFlightLock);
-							if (InFlightPackages.Contains(Task->PackageName))
-							{
-								bHandledByExtension = true;
-								break;
-							}
-						}
-
-						UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Dispatching async audit for saved %s asset %s"),
-							*Ext.Name.ToString(), *Task->PackageName);
-						DispatchBackgroundWriteTask(MoveTemp(*Task));
-						bHandledByExtension = true;
-						break;
-					}
-				}
-			}
-
-			// Fall back to generic DataAsset auditor
-			if (!bHandledByExtension)
-			{
-				if (const UDataAsset* DA = Cast<UDataAsset>(Object))
-				{
-					FDataAssetAuditData Data = FBlueprintAuditor::GatherDataAssetData(DA);
-
-					{
-						FScopeLock Lock(&InFlightLock);
-						if (InFlightPackages.Contains(Data.PackageName))
-						{
-							return true;
-						}
-					}
-
-					UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Dispatching async audit for saved DataAsset %s"), *Data.Name);
-					DispatchBackgroundWrite(MoveTemp(Data));
-				}
-			}
-		}
-		return true; // continue iteration
-	});
+	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Dispatching async audit for saved %s"), *Audited->GetPathName());
+	DispatchWrite(MoveTemp(*Task), FString(), FPaths::ConvertRelativePathToFull(PackageFileName));
 }
 
 void UBlueprintAuditSubsystem::OnAssetRemoved(const FAssetData& AssetData)
@@ -415,6 +411,7 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 	{
 		StaleCheckStartTime = FPlatformTime::Seconds();
 		ResetIdleGateForRun();
+		PackagesSavedDuringRun.Reset();
 
 		IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 		StaleCheckEntries.Reset();
@@ -635,27 +632,11 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 					continue;
 				}
 
-				FString StoredHash;
-				FString FileContent;
-				if (FFileHelper::LoadFileToString(FileContent, *Entry.AuditPath))
-				{
-					const FString HashPrefix = TEXT("Hash: ");
-					int32 Pos = FileContent.Find(HashPrefix);
-					if (Pos != INDEX_NONE)
-					{
-						Pos += HashPrefix.Len();
-						int32 EndPos = FileContent.Find(TEXT("\n"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Pos);
-						if (EndPos == INDEX_NONE)
-						{
-							EndPos = FileContent.Len();
-						}
-						StoredHash = FileContent.Mid(Pos, EndPos - Pos).TrimEnd();
-					}
-				}
-
+				const FString StoredHash = FAuditFileUtils::ReadStoredAuditHashFromFile(Entry.AuditPath);
 				if (CurrentHash != StoredHash)
 				{
-					StaleResults.Add(Entry);
+					FStaleCheckEntry& Stale = StaleResults.Add_GetRef(Entry);
+					Stale.CurrentHash = CurrentHash;
 				}
 			}
 
@@ -677,6 +658,7 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		StaleProcessIndex = 0;
 		StaleReAuditedCount = 0;
 		StaleFailedCount = 0;
+		StaleSkippedCount = 0;
 		AssetsSinceGC = 0;
 		TickFrameCounter = 0;
 
@@ -742,10 +724,12 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		EndProgressNotification();
 
 		const double Elapsed = FPlatformTime::Seconds() - StaleCheckStartTime;
-		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check complete: %d scanned, %d re-audited, %d failed in %.2fs"),
-			StaleCheckEntries.Num(), StaleReAuditedCount, StaleFailedCount, Elapsed);
+		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check complete: %d scanned, %d re-audited, %d skipped, %d failed in %.2fs"),
+			StaleCheckEntries.Num(), StaleReAuditedCount, StaleSkippedCount, StaleFailedCount, Elapsed);
 
 		SweepOrphanedAuditFiles();
+		AuditWrite::SweepStaleTempFiles(
+			FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Fathom")), FTimespan::FromMinutes(10.0));
 
 		// Tell the user what was left out, and why. A silently absent audit file
 		// is indistinguishable from a Fathom bug.
@@ -913,101 +897,45 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	// repeats on every editor launch, and the quarantine is what breaks the loop.
 	const FScopedAuditBreadcrumb Breadcrumb(PackageName);
 
+	// Saved since Phase 2 hashed it: on-save has audited, or is auditing, the
+	// new file. Dispatching here would supersede that write with one that then
+	// fails its hash check, leaving nothing written.
+	if (PackagesSavedDuringRun.Contains(FName(*PackageName)))
+	{
+		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Skipping re-audit of %s, it was saved during the run"), *PackageName);
+		++StaleSkippedCount;
+		return;
+	}
+
+	// Unsaved edits: loading returns the in-memory object, whose content does
+	// not match the file the serializer hashes. The next save audits it.
+	if (const UPackage* Existing = FindPackage(nullptr, *PackageName); Existing != nullptr && Existing->IsDirty())
+	{
+		UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Skipping re-audit of %s, it has unsaved changes. Saving it audits it."), *PackageName);
+		++StaleSkippedCount;
+		return;
+	}
+
+	TOptional<FAuditWriteTask> Task;
 	switch (StaleEntry.AssetType)
 	{
 	case EAuditAssetType::Blueprint:
-	{
-		UBlueprint* BP = Cast<UBlueprint>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
-		if (!BP)
-		{
-			++StaleFailedCount;
-			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load Blueprint %s for re-audit"), *PackageName);
-			return;
-		}
-#if FATHOM_HAS_CONTROLRIG_BLUEPRINT
-		if (const UControlRigBlueprint* CRBP = Cast<UControlRigBlueprint>(BP))
-		{
-			FControlRigAuditData Data = FBlueprintAuditor::GatherControlRigData(CRBP);
-			DispatchBackgroundWrite(MoveTemp(Data));
-		}
-		else
-#endif
-		{
-			FBlueprintAuditData Data = FBlueprintAuditor::GatherBlueprintData(BP);
-			DispatchBackgroundWrite(MoveTemp(Data));
-		}
-		++StaleReAuditedCount;
-		return;
-	}
+	case EAuditAssetType::ControlRig:
 	case EAuditAssetType::DataTable:
-	{
-		UDataTable* DT = Cast<UDataTable>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
-		if (!DT)
-		{
-			++StaleFailedCount;
-			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load DataTable %s for re-audit"), *PackageName);
-			return;
-		}
-		FDataTableAuditData Data = FBlueprintAuditor::GatherDataTableData(DT);
-		DispatchBackgroundWrite(MoveTemp(Data));
-		++StaleReAuditedCount;
-		return;
-	}
 	case EAuditAssetType::DataAsset:
-	{
-		UDataAsset* DA = Cast<UDataAsset>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
-		if (!DA)
-		{
-			++StaleFailedCount;
-			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load DataAsset %s for re-audit"), *PackageName);
-			return;
-		}
-		FDataAssetAuditData Data = FBlueprintAuditor::GatherDataAssetData(DA);
-		DispatchBackgroundWrite(MoveTemp(Data));
-		++StaleReAuditedCount;
-		return;
-	}
 	case EAuditAssetType::UserDefinedStruct:
-	{
-		UUserDefinedStruct* UDS = Cast<UUserDefinedStruct>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
-		if (!UDS)
-		{
-			++StaleFailedCount;
-			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load UserDefinedStruct %s for re-audit"), *PackageName);
-			return;
-		}
-		FUserDefinedStructAuditData Data = FBlueprintAuditor::GatherUserDefinedStructData(UDS);
-		DispatchBackgroundWrite(MoveTemp(Data));
-		++StaleReAuditedCount;
-		return;
-	}
 	case EAuditAssetType::Material:
-	{
-		UMaterialInterface* Mat = Cast<UMaterialInterface>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
-		if (!Mat)
-		{
-			++StaleFailedCount;
-			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load Material %s for re-audit"), *PackageName);
-			return;
-		}
-		FMaterialAuditData Data = FMaterialAuditor::GatherData(Mat);
-		DispatchBackgroundWrite(MoveTemp(Data));
-		++StaleReAuditedCount;
-		return;
-	}
 	case EAuditAssetType::BehaviorTree:
 	{
-		UBehaviorTree* BT = Cast<UBehaviorTree>(FAuditLoadGuard::TryLoadAuditableAsset(PackageName));
-		if (!BT)
+		UObject* Loaded = FAuditLoadGuard::TryLoadAuditableAsset(PackageName);
+		if (!Loaded)
 		{
 			++StaleFailedCount;
-			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load BehaviorTree %s for re-audit"), *PackageName);
+			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load %s for re-audit"), *PackageName);
 			return;
 		}
-		FBehaviorTreeAuditData Data = FBehaviorTreeAuditor::GatherData(BT);
-		DispatchBackgroundWrite(MoveTemp(Data));
-		++StaleReAuditedCount;
-		return;
+		Task = MakeWriteTaskForObject(Loaded);
+		break;
 	}
 	default:
 	{
@@ -1015,21 +943,30 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 		{
 			if (Ext.ReAuditStaleEntry)
 			{
-				TOptional<FAuditWriteTask> Task = Ext.ReAuditStaleEntry(StaleEntry);
+				Task = Ext.ReAuditStaleEntry(StaleEntry);
 				if (Task.IsSet())
 				{
-					DispatchBackgroundWriteTask(MoveTemp(*Task));
-					++StaleReAuditedCount;
-					return;
+					break;
 				}
 			}
 		}
+		break;
+	}
+	}
+
+	if (!Task.IsSet())
+	{
 		++StaleFailedCount;
 		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: No handler for stale asset %s (type %d)"),
 			*PackageName, static_cast<int32>(StaleEntry.AssetType));
 		return;
 	}
-	}
+
+	// The audit is only valid for the file Phase 2 found stale. If the file has
+	// changed since, the serializer's Hash: line no longer matches and the write
+	// is dropped; the next launch picks the asset up again.
+	DispatchWrite(MoveTemp(*Task), StaleEntry.CurrentHash, FString());
+	++StaleReAuditedCount;
 }
 
 bool UBlueprintAuditSubsystem::ShouldYieldToAssetCompilation()
@@ -1161,207 +1098,46 @@ void UBlueprintAuditSubsystem::CancelStaleCheck()
 	StaleCheckPhase = EStaleCheckPhase::Done;
 }
 
-void UBlueprintAuditSubsystem::DispatchBackgroundWrite(FBlueprintAuditData&& Data)
+void UBlueprintAuditSubsystem::DispatchWrite(FAuditWriteTask&& Task, const FString& ExpectedHash, const FString& StatSourcePath)
 {
-	const FString PackageName = Data.PackageName;
-	const FString OutputPath = Data.OutputPath;
-
-	// Add to in-flight set (under lock)
-	{
-		FScopeLock Lock(&InFlightLock);
-		InFlightPackages.Add(PackageName);
-	}
-
-	CleanupCompletedFutures();
-
-	// Capture Data by move, PackageName/OutputPath by copy for the lambda
-	TFuture<void> Future = Async(EAsyncExecution::ThreadPool,
-		[this, MovedData = MoveTemp(Data), PackageName, OutputPath]()
-		{
-			const FString Markdown = FBlueprintAuditor::SerializeToMarkdown(MovedData);
-			FBlueprintAuditor::WriteAuditFile(Markdown, OutputPath);
-
-			// Remove from in-flight set
-			FScopeLock Lock(&InFlightLock);
-			InFlightPackages.Remove(PackageName);
-		});
-
-	PendingFutures.Add(MoveTemp(Future));
-}
-
-void UBlueprintAuditSubsystem::DispatchBackgroundWrite(FDataTableAuditData&& Data)
-{
-	const FString PackageName = Data.PackageName;
-	const FString OutputPath = Data.OutputPath;
-
-	{
-		FScopeLock Lock(&InFlightLock);
-		InFlightPackages.Add(PackageName);
-	}
-
-	CleanupCompletedFutures();
-
-	TFuture<void> Future = Async(EAsyncExecution::ThreadPool,
-		[this, MovedData = MoveTemp(Data), PackageName, OutputPath]()
-		{
-			const FString Markdown = FBlueprintAuditor::SerializeDataTableToMarkdown(MovedData);
-			FBlueprintAuditor::WriteAuditFile(Markdown, OutputPath);
-
-			FScopeLock Lock(&InFlightLock);
-			InFlightPackages.Remove(PackageName);
-		});
-
-	PendingFutures.Add(MoveTemp(Future));
-}
-
-void UBlueprintAuditSubsystem::DispatchBackgroundWrite(FDataAssetAuditData&& Data)
-{
-	const FString PackageName = Data.PackageName;
-	const FString OutputPath = Data.OutputPath;
-
-	{
-		FScopeLock Lock(&InFlightLock);
-		InFlightPackages.Add(PackageName);
-	}
-
-	CleanupCompletedFutures();
-
-	TFuture<void> Future = Async(EAsyncExecution::ThreadPool,
-		[this, MovedData = MoveTemp(Data), PackageName, OutputPath]()
-		{
-			const FString Markdown = FBlueprintAuditor::SerializeDataAssetToMarkdown(MovedData);
-			FBlueprintAuditor::WriteAuditFile(Markdown, OutputPath);
-
-			FScopeLock Lock(&InFlightLock);
-			InFlightPackages.Remove(PackageName);
-		});
-
-	PendingFutures.Add(MoveTemp(Future));
-}
-
-void UBlueprintAuditSubsystem::DispatchBackgroundWrite(FUserDefinedStructAuditData&& Data)
-{
-	const FString PackageName = Data.PackageName;
-	const FString OutputPath = Data.OutputPath;
-
-	{
-		FScopeLock Lock(&InFlightLock);
-		InFlightPackages.Add(PackageName);
-	}
-
-	CleanupCompletedFutures();
-
-	TFuture<void> Future = Async(EAsyncExecution::ThreadPool,
-		[this, MovedData = MoveTemp(Data), PackageName, OutputPath]()
-		{
-			const FString Markdown = FBlueprintAuditor::SerializeUserDefinedStructToMarkdown(MovedData);
-			FBlueprintAuditor::WriteAuditFile(Markdown, OutputPath);
-
-			FScopeLock Lock(&InFlightLock);
-			InFlightPackages.Remove(PackageName);
-		});
-
-	PendingFutures.Add(MoveTemp(Future));
-}
-
-void UBlueprintAuditSubsystem::DispatchBackgroundWrite(FControlRigAuditData&& Data)
-{
-	const FString PackageName = Data.PackageName;
-	const FString OutputPath = Data.OutputPath;
-
-	{
-		FScopeLock Lock(&InFlightLock);
-		InFlightPackages.Add(PackageName);
-	}
-
-	CleanupCompletedFutures();
-
-	TFuture<void> Future = Async(EAsyncExecution::ThreadPool,
-		[this, MovedData = MoveTemp(Data), PackageName, OutputPath]()
-		{
-			const FString Markdown = FBlueprintAuditor::SerializeControlRigToMarkdown(MovedData);
-			FBlueprintAuditor::WriteAuditFile(Markdown, OutputPath);
-
-			FScopeLock Lock(&InFlightLock);
-			InFlightPackages.Remove(PackageName);
-		});
-
-	PendingFutures.Add(MoveTemp(Future));
-}
-
-void UBlueprintAuditSubsystem::DispatchBackgroundWrite(FMaterialAuditData&& Data)
-{
-	const FString PackageName = Data.PackageName;
-	const FString OutputPath = Data.OutputPath;
-
-	{
-		FScopeLock Lock(&InFlightLock);
-		InFlightPackages.Add(PackageName);
-	}
-
-	CleanupCompletedFutures();
-
-	TFuture<void> Future = Async(EAsyncExecution::ThreadPool,
-		[this, MovedData = MoveTemp(Data), PackageName, OutputPath]()
-		{
-			const FString Markdown = FMaterialAuditor::SerializeToMarkdown(MovedData);
-			FBlueprintAuditor::WriteAuditFile(Markdown, OutputPath);
-
-			FScopeLock Lock(&InFlightLock);
-			InFlightPackages.Remove(PackageName);
-		});
-
-	PendingFutures.Add(MoveTemp(Future));
-}
-
-void UBlueprintAuditSubsystem::DispatchBackgroundWrite(FBehaviorTreeAuditData&& Data)
-{
-	const FString PackageName = Data.PackageName;
-	const FString OutputPath = Data.OutputPath;
-
-	{
-		FScopeLock Lock(&InFlightLock);
-		InFlightPackages.Add(PackageName);
-	}
-
-	CleanupCompletedFutures();
-
-	TFuture<void> Future = Async(EAsyncExecution::ThreadPool,
-		[this, MovedData = MoveTemp(Data), PackageName, OutputPath]()
-		{
-			const FString Markdown = FBehaviorTreeAuditor::SerializeToMarkdown(MovedData);
-			FBlueprintAuditor::WriteAuditFile(Markdown, OutputPath);
-
-			FScopeLock Lock(&InFlightLock);
-			InFlightPackages.Remove(PackageName);
-		});
-
-	PendingFutures.Add(MoveTemp(Future));
-}
-
-void UBlueprintAuditSubsystem::DispatchBackgroundWriteTask(FAuditWriteTask&& Task)
-{
-	if (!Task.Execute)
+	if (!Task.Serialize || !WriteState.IsValid())
 	{
 		return;
 	}
 
-	const FString PackageName = Task.PackageName;
-
+	FAuditWriteContext Context(WriteState.ToSharedRef());
+	Context.Package = Task.PackageName;
+	Context.Generation = WriteState->BeginGeneration(Task.PackageName);
+	Context.ExpectedHash = ExpectedHash;
+	if (!StatSourcePath.IsEmpty())
 	{
-		FScopeLock Lock(&InFlightLock);
-		InFlightPackages.Add(PackageName);
+		Context.SourcePath = StatSourcePath;
+		Context.Stat = FAuditFileStat::Read(StatSourcePath);
+		if (!Context.Stat.IsSet())
+		{
+			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Could not stat %s, writing its audit unverified"), *StatSourcePath);
+		}
 	}
 
 	CleanupCompletedFutures();
 
+	// Captures no pointer to the subsystem, so a worker that outlives
+	// Deinitialize is harmless.
 	TFuture<void> Future = Async(EAsyncExecution::ThreadPool,
-		[this, MovedTask = MoveTemp(Task), PackageName]()
+		[MovedTask = MoveTemp(Task), Context = MoveTemp(Context)]()
 		{
-			MovedTask.Execute();
+			const int32 DelayMs = CVarDebugWriteDelayMs.GetValueOnAnyThread();
+			if (DelayMs > 0)
+			{
+				FPlatformProcess::Sleep(DelayMs / 1000.0f);
+			}
 
-			FScopeLock Lock(&InFlightLock);
-			InFlightPackages.Remove(PackageName);
+			if (Context.State->bShuttingDown)
+			{
+				return;
+			}
+
+			AuditWrite::WriteVerified(MovedTask.Serialize(), MovedTask.OutputPath, Context);
 		});
 
 	PendingFutures.Add(MoveTemp(Future));
@@ -1382,7 +1158,9 @@ void UBlueprintAuditSubsystem::CleanupCompletedFutures()
 	//
 	// Blocking the game thread on the oldest write is acceptable: these are
 	// serialize-plus-write tasks measured in milliseconds, and the cap is only
-	// reached when writes are already falling behind.
+	// reached when writes are already falling behind. The exception is a write
+	// whose audit file another process holds open, which can back off for up to
+	// about a second (see AuditWrite.cpp).
 	while (PendingFutures.Num() >= MaxInFlightWrites)
 	{
 		if (PendingFutures[0].IsValid())

@@ -209,6 +209,17 @@ Residuals:
 - ExpectedHash ABA is theoretical and noted only.
 - **PR3 alone.** An on-save write and a startup re-audit of the same package can collide. The newer generation wins; if its check fails, the audit stays stale until next launch, because there is no requeue before PR5.
 
+**As implemented (PR3).** Departures from the design above, from two review rounds:
+
+- A startup entry whose package was saved since `BuildingList` (`PackagesSavedDuringRun`) is skipped, so it cannot supersede the on-save write. This closes the collision above.
+- A startup entry whose package is resident and dirty before the load is skipped. A dirty check after the load is left to Step 0, because Blueprints dirtied by loading would then never re-audit.
+- The on-save stat uses the save event's `PackageFileName` (so `.umap` works), and `SAVE_Async` saves wait for their file first.
+- `FAuditWriteState` has two locks: `GenerationLock` (the map, taken by the game thread) and `WriteLock` (final checks plus the replace, workers only). The `ExpectedHash` check runs before any temp file is written.
+- On Windows the stat is the raw NTFS last-write time (`GetFileAttributesExW`); `IFileManager::GetStatData` rounds to seconds. `MoveFileExW` gets UE's `\\?\` long-path normalization.
+- Replace retries back off for about 1 s in total; a read-only destination fails at once.
+- `Requeue` is not added until PR5 needs it.
+- Known and accepted until PR5: a clean resident package whose file changed on disk is still audited from memory with the new hash (bug 4).
+
 ### PR3b: release Fathom's file locks (bug 11; merged after PR4, lands with PR5)
 
 **Reset set.** Packages that appear in `OnEndLoadPackage` contexts during Fathom's own `LoadObject` calls (including those inside `ReAuditStaleEntry`) or during `OnChangeTick`'s `ReloadPackages` for the notification, relinked ones included, that also:

@@ -1,6 +1,7 @@
 #include "Audit/AuditLoadGuard.h"
 
 #include "Audit/AuditFileUtils.h"
+#include "Audit/AuditWrite.h"
 #include "FathomUELinkModule.h"
 
 #include "AssetRegistry/AssetData.h"
@@ -438,7 +439,7 @@ void FAuditLoadGuard::WriteSkipReport()
 		TEXT("output may be incomplete."),
 		EAuditSkipReason::Suspect);
 
-	if (FFileHelper::SaveStringToFile(Content, *ReportPath))
+	if (AuditWrite::WriteAtomic(Content, ReportPath))
 	{
 		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Wrote skip report to %s"), *ReportPath);
 	}

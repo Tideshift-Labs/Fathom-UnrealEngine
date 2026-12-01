@@ -1,0 +1,293 @@
+#include "Audit/AuditWrite.h"
+
+#include "Audit/AuditFileUtils.h"
+#include "FathomUELinkModule.h"
+#include "GenericPlatform/GenericPlatformFile.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformProcess.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeLock.h"
+
+#if PLATFORM_WINDOWS
+#include "Windows/AllowWindowsPlatformTypes.h"
+#include "Windows/WindowsHWrapper.h"
+#include "Windows/HideWindowsPlatformTypes.h"
+#endif
+
+namespace
+{
+	enum class EReplaceResult : uint8
+	{
+		Replaced,
+		/** Another process has the destination open. Worth retrying shortly. */
+		Busy,
+		Failed,
+	};
+
+	/**
+	 * Backoff between replace attempts while a reader holds the audit: about 1 s
+	 * in total. Kept short because a worker sleeping here still counts against
+	 * the subsystem's in-flight write cap.
+	 */
+	constexpr float ReplaceRetrySeconds[] = { 0.05f, 0.1f, 0.2f, 0.3f, 0.4f };
+	constexpr int32 MaxReplaceAttempts = UE_ARRAY_COUNT(ReplaceRetrySeconds) + 1;
+
+	FString MakeTempPath(const FString& OutputPath)
+	{
+		static std::atomic<uint32> Counter{0};
+		return FString::Printf(TEXT("%s.%u.%u.tmp"), *OutputPath, FPlatformProcess::GetCurrentProcessId(), Counter.fetch_add(1));
+	}
+
+#if PLATFORM_WINDOWS
+	/**
+	 * What FWindowsPlatformFile does before calling Win32: an absolute path with
+	 * backslashes, and the \\?\ prefix once it reaches MAX_PATH, so long paths
+	 * work without the LongPathsEnabled registry setting.
+	 */
+	FString ToWin32Path(const FString& Path)
+	{
+		FString Result = FPaths::ConvertRelativePathToFull(Path);
+		Result.ReplaceCharInline(TEXT('/'), TEXT('\\'));
+		if (Result.Len() >= MAX_PATH && !Result.StartsWith(TEXT("\\\\?\\")))
+		{
+			Result = Result.StartsWith(TEXT("\\\\"))
+				? TEXT("\\\\?\\UNC\\") + Result.RightChop(2)
+				: TEXT("\\\\?\\") + Result;
+		}
+		return Result;
+	}
+#endif
+
+	/**
+	 * Replace Dest with Tmp in one step, so a reader sees either the old file or
+	 * the new one, never a missing or partial one. IFileManager::Move deletes the
+	 * destination first, so it cannot be used here.
+	 */
+	EReplaceResult ReplaceFile(const FString& Tmp, const FString& Dest)
+	{
+#if PLATFORM_WINDOWS
+		if (::MoveFileExW(*ToWin32Path(Tmp), *ToWin32Path(Dest), MOVEFILE_REPLACE_EXISTING))
+		{
+			return EReplaceResult::Replaced;
+		}
+		const DWORD Error = ::GetLastError();
+		if (Error == ERROR_SHARING_VIOLATION)
+		{
+			return EReplaceResult::Busy;
+		}
+		// Access denied is also what an open handle without share-delete gives,
+		// but a read-only destination will never succeed, so do not wait on it.
+		if (Error == ERROR_ACCESS_DENIED)
+		{
+			const DWORD Attributes = ::GetFileAttributesW(*ToWin32Path(Dest));
+			const bool bReadOnly = Attributes != INVALID_FILE_ATTRIBUTES && (Attributes & FILE_ATTRIBUTE_READONLY) != 0;
+			return bReadOnly ? EReplaceResult::Failed : EReplaceResult::Busy;
+		}
+		return EReplaceResult::Failed;
+#else
+		// rename(2) replaces atomically on POSIX.
+		return IPlatformFile::GetPlatformPhysical().MoveFile(*Dest, *Tmp) ? EReplaceResult::Replaced : EReplaceResult::Failed;
+#endif
+	}
+
+	bool WriteTempFile(const FString& Content, const FString& Tmp)
+	{
+		if (FFileHelper::SaveStringToFile(Content, *Tmp))
+		{
+			return true;
+		}
+		IFileManager::Get().Delete(*Tmp, false, false, true);
+		return false;
+	}
+
+	void DeleteTempFile(const FString& Tmp)
+	{
+		IFileManager::Get().Delete(*Tmp, false, false, true);
+	}
+}
+
+TOptional<FAuditFileStat> FAuditFileStat::Read(const FString& Path)
+{
+	FAuditFileStat Stat;
+#if PLATFORM_WINDOWS
+	WIN32_FILE_ATTRIBUTE_DATA Data;
+	if (!::GetFileAttributesExW(*ToWin32Path(Path), GetFileExInfoStandard, &Data)
+		|| (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+	{
+		return {};
+	}
+	Stat.Size = (static_cast<int64>(Data.nFileSizeHigh) << 32) | Data.nFileSizeLow;
+
+	// FILETIME counts 100 ns ticks from 1601-01-01, the same unit as FDateTime.
+	static const int64 Epoch1601 = FDateTime(1601, 1, 1).GetTicks();
+	const int64 FileTimeTicks = (static_cast<int64>(Data.ftLastWriteTime.dwHighDateTime) << 32) | Data.ftLastWriteTime.dwLowDateTime;
+	Stat.ModificationTime = FDateTime(Epoch1601 + FileTimeTicks);
+#else
+	const FFileStatData Data = IFileManager::Get().GetStatData(*Path);
+	if (!Data.bIsValid || Data.bIsDirectory)
+	{
+		return {};
+	}
+	Stat.Size = Data.FileSize;
+	Stat.ModificationTime = Data.ModificationTime;
+#endif
+	return Stat;
+}
+
+uint32 FAuditWriteState::BeginGeneration(FName Package)
+{
+	FScopeLock ScopeLock(&GenerationLock);
+	const uint32 Generation = ++NextGeneration;
+	LatestGeneration.Add(Package, Generation);
+	return Generation;
+}
+
+bool FAuditWriteState::IsLatestGeneration(FName Package, uint32 Generation)
+{
+	FScopeLock ScopeLock(&GenerationLock);
+	const uint32* Latest = LatestGeneration.Find(Package);
+	return Latest == nullptr || *Latest == Generation;
+}
+
+bool AuditWrite::WriteVerified(const FString& Content, const FString& OutputPath, const FAuditWriteContext& Context)
+{
+	FAuditWriteState& State = *Context.State;
+	if (State.bShuttingDown)
+	{
+		return false;
+	}
+
+	// The serializer hashes the file on disk, not the bytes the gathered object
+	// came from. A mismatch means the file changed in between. Content-only, so
+	// it needs no lock.
+	if (!Context.ExpectedHash.IsEmpty()
+		&& !FAuditFileUtils::ReadStoredAuditHash(Content).Equals(Context.ExpectedHash, ESearchCase::IgnoreCase))
+	{
+		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Not writing %s: source changed since it was hashed"), *OutputPath);
+		return false;
+	}
+
+	const FString Tmp = MakeTempPath(OutputPath);
+	if (!WriteTempFile(Content, Tmp))
+	{
+		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to write %s"), *Tmp);
+		return false;
+	}
+
+	const TCHAR* Rejection = nullptr;
+	bool bFailed = false;
+	{
+		FScopeLock ScopeLock(&State.WriteLock);
+
+		for (int32 Attempt = 1; ; ++Attempt)
+		{
+			if (State.bShuttingDown)
+			{
+				Rejection = TEXT("shutting down");
+				break;
+			}
+
+			// A newer dispatch for this package supersedes us, whatever it finds.
+			if (!State.IsLatestGeneration(Context.Package, Context.Generation))
+			{
+				Rejection = TEXT("superseded by a newer audit");
+				break;
+			}
+
+			if (Context.Stat.IsSet() && FAuditFileStat::Read(Context.SourcePath) != Context.Stat)
+			{
+				Rejection = TEXT("source changed since it was saved");
+				break;
+			}
+
+			const EReplaceResult Result = ReplaceFile(Tmp, OutputPath);
+			if (Result == EReplaceResult::Replaced)
+			{
+				break;
+			}
+			if (Result == EReplaceResult::Failed || Attempt >= MaxReplaceAttempts)
+			{
+				bFailed = true;
+				break;
+			}
+
+			// A reader has the audit open. Let it finish, then re-check
+			// everything: a newer generation may have been issued meanwhile.
+			FScopeUnlock Unlock(&State.WriteLock);
+			FPlatformProcess::Sleep(ReplaceRetrySeconds[Attempt - 1]);
+		}
+	}
+
+	if (Rejection != nullptr || bFailed)
+	{
+		DeleteTempFile(Tmp);
+		if (bFailed)
+		{
+			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to replace %s"), *OutputPath);
+		}
+		else
+		{
+			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Not writing %s: %s"), *OutputPath, Rejection);
+		}
+		return false;
+	}
+
+	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Audit saved to %s"), *OutputPath);
+	return true;
+}
+
+bool AuditWrite::WriteAtomic(const FString& Content, const FString& OutputPath)
+{
+	const FString Tmp = MakeTempPath(OutputPath);
+	if (!WriteTempFile(Content, Tmp))
+	{
+		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to write %s"), *Tmp);
+		return false;
+	}
+
+	for (int32 Attempt = 1; ; ++Attempt)
+	{
+		const EReplaceResult Result = ReplaceFile(Tmp, OutputPath);
+		if (Result == EReplaceResult::Replaced)
+		{
+			return true;
+		}
+		if (Result == EReplaceResult::Failed || Attempt >= MaxReplaceAttempts)
+		{
+			DeleteTempFile(Tmp);
+			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to replace %s"), *OutputPath);
+			return false;
+		}
+		FPlatformProcess::Sleep(ReplaceRetrySeconds[Attempt - 1]);
+	}
+}
+
+void AuditWrite::SweepStaleTempFiles(const FString& Dir, FTimespan MaxAge)
+{
+	TArray<FString> TempFiles;
+	IFileManager::Get().FindFilesRecursive(TempFiles, *Dir, TEXT("*.tmp"), true, false);
+
+	const FDateTime Cutoff = FDateTime::UtcNow() - MaxAge;
+	int32 Deleted = 0;
+	for (const FString& Path : TempFiles)
+	{
+		// Only our own pattern: <name>.md.<pid>.<n>.tmp or <name>.json.<pid>.<n>.tmp.
+		const FString Name = FPaths::GetCleanFilename(Path);
+		if (!Name.Contains(TEXT(".md.")) && !Name.Contains(TEXT(".json.")))
+		{
+			continue;
+		}
+
+		const FDateTime Modified = IFileManager::Get().GetTimeStamp(*Path);
+		if (Modified != FDateTime::MinValue() && Modified < Cutoff && IFileManager::Get().Delete(*Path, false, false, true))
+		{
+			++Deleted;
+		}
+	}
+
+	if (Deleted > 0)
+	{
+		UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Removed %d leftover temporary audit file(s)"), Deleted);
+	}
+}

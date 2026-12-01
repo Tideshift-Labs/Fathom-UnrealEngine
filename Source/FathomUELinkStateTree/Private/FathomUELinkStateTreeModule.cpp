@@ -97,11 +97,11 @@ void FFathomUELinkStateTreeModule::StartupModule()
 		FStateTreeAuditData Data = FStateTreeAuditor::GatherData(ST);
 
 		FAuditWriteTask Task;
-		Task.PackageName = Data.PackageName;
-		Task.Execute = [MovedData = MoveTemp(Data)]()
+		Task.PackageName = FName(*Data.PackageName);
+		Task.OutputPath = Data.OutputPath;
+		Task.Serialize = [MovedData = MoveTemp(Data)]()
 		{
-			const FString Markdown = FStateTreeAuditor::SerializeToMarkdown(MovedData);
-			FAuditFileUtils::WriteAuditFile(Markdown, MovedData.OutputPath);
+			return FStateTreeAuditor::SerializeToMarkdown(MovedData);
 		};
 
 		return Task;
@@ -148,11 +148,11 @@ void FFathomUELinkStateTreeModule::StartupModule()
 		FStateTreeAuditData Data = FStateTreeAuditor::GatherData(ST);
 
 		FAuditWriteTask Task;
-		Task.PackageName = Data.PackageName;
-		Task.Execute = [MovedData = MoveTemp(Data)]()
+		Task.PackageName = FName(*Data.PackageName);
+		Task.OutputPath = Data.OutputPath;
+		Task.Serialize = [MovedData = MoveTemp(Data)]()
 		{
-			const FString Markdown = FStateTreeAuditor::SerializeToMarkdown(MovedData);
-			FAuditFileUtils::WriteAuditFile(Markdown, MovedData.OutputPath);
+			return FStateTreeAuditor::SerializeToMarkdown(MovedData);
 		};
 
 		return Task;

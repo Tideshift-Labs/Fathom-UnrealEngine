@@ -55,10 +55,31 @@ struct FATHOMUELINK_API FAuditFileUtils
 	 */
 	static FString ToProjectRelativeSourcePath(const FString& AbsPath);
 
-	/** Compute an MD5 hash of the file at the given path. Returns empty string on failure. */
+	/**
+	 * Compute an MD5 hash of the file at the given path, read through
+	 * OpenSharedReader. Returns empty string on failure.
+	 */
 	static FString ComputeFileHash(const FString& FilePath);
 
-	/** Write audit content to disk. Returns true on success. */
+	/**
+	 * Open a file for reading without blocking other processes from replacing or
+	 * deleting it. A plain read handle on Windows shares read access only, so a
+	 * source control sync that lands while Fathom is hashing fails to unlink the
+	 * file. Returns null if the file cannot be opened.
+	 */
+	static TUniquePtr<FArchive> OpenSharedReader(const FString& Path);
+
+	/** The value of the "Hash: " line in audit content, or empty if there is none. */
+	static FString ReadStoredAuditHash(const FString& AuditContent);
+
+	/** ReadStoredAuditHash on the audit file at AuditPath. Empty if it cannot be read. */
+	static FString ReadStoredAuditHashFromFile(const FString& AuditPath);
+
+	/**
+	 * Write audit content to disk by atomic replace, so a reader never sees a
+	 * missing or partial file. Unverified: on-save and startup audits go through
+	 * the subsystem's verified write instead. Returns true on success.
+	 */
 	static bool WriteAuditFile(const FString& Content, const FString& OutputPath);
 
 	/** Write (or overwrite) audit-manifest.json in Saved/Fathom/. */
