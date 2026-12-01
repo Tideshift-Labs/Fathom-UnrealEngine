@@ -144,9 +144,16 @@ private:
 	 * Ticker-driven gate in front of every load phase. Returns true only once
 	 * IsSafeToLoadAssetsNow has held continuously for IdleSettleSeconds, so we do
 	 * not start loading in a brief gap between two of the engine's own loads.
-	 * Gives up after MaxIdleWaitSeconds and proceeds anyway.
+	 * Gives up after GetMaxIdleWaitSeconds of one continuous wait and proceeds
+	 * anyway; that bypass then holds until the next run.
 	 */
 	bool WaitForEditorIdle();
+
+	/** Re-arm the idle gate. Called at the start of every run. */
+	void ResetIdleGateForRun();
+
+	/** DefaultMaxIdleWaitSeconds, or the Fathom.Audit.Debug.MaxIdleWaitSeconds override. */
+	static double GetMaxIdleWaitSeconds();
 
 	/** Walk the audit directory and delete audit files whose source .uasset no longer exists. */
 	void SweepOrphanedAuditFiles();
@@ -201,7 +208,7 @@ private:
 	/** Throttles the "waiting for the editor" log line. */
 	double LastIdleLogTime = 0.0;
 
-	/** Set once we give up waiting. From then on loads proceed unconditionally. */
+	/** Set once we give up waiting. Loads then proceed unconditionally until the next run. */
 	bool bIdleGateBypassed = false;
 
 	// --- Asset compilation politeness gate ---
@@ -285,7 +292,7 @@ private:
 	 * quarantine in FAuditLoadGuard makes a crash cost one launch, not a loop.
 	 * A running PIE session is exempt from this cap and is always waited out.
 	 */
-	static constexpr double MaxIdleWaitSeconds = 120.0;
+	static constexpr double DefaultMaxIdleWaitSeconds = 120.0;
 
 	/** Minimum gap between "waiting for the editor" log lines. */
 	static constexpr double IdleLogIntervalSeconds = 15.0;
@@ -293,7 +300,7 @@ private:
 	/**
 	 * How long to yield to asset compilation before auditing alongside it anyway.
 	 *
-	 * Unlike MaxIdleWaitSeconds this is not a permanent bypass: the gate is
+	 * Unlike DefaultMaxIdleWaitSeconds this is not a permanent bypass: the gate is
 	 * re-evaluated every tick, so a project that compiles continuously still makes
 	 * audit progress, and a project that goes quiet gets the full yield again. The
 	 * cap only exists so a never-quiet project still finishes.

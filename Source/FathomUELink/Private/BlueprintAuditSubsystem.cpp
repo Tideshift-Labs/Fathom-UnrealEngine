@@ -28,6 +28,19 @@
 #include "HAL/IConsoleManager.h"
 #include "Framework/Application/SlateApplication.h"
 
+namespace
+{
+	TAutoConsoleVariable<float> CVarDebugMaxIdleWaitSeconds(
+		TEXT("Fathom.Audit.Debug.MaxIdleWaitSeconds"),
+		0.0f,
+		TEXT("Debug: how long the audit waits for the editor to go idle before proceeding anyway. 0 uses the default (120s)."));
+
+	TAutoConsoleVariable<float> CVarDebugForceNotIdlePeriod(
+		TEXT("Fathom.Audit.Debug.ForceNotIdlePeriod"),
+		0.0f,
+		TEXT("Debug: alternate the audit's idle gate between \"not idle\" and \"idle\" every N seconds. 0 disables."));
+}
+
 void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
@@ -143,6 +156,15 @@ void UBlueprintAuditSubsystem::OnPackageSaved(const FString& PackageFileName, UP
 
 	// Skip procedural/cook saves
 	if (ObjectSaveContext.IsCooking() || ObjectSaveContext.IsProceduralSave())
+	{
+		return;
+	}
+
+	// Autosaves write to Saved/Autosaves, not the source file, so the source still
+	// holds the last real save. Auditing here would stamp unsaved state with that
+	// file's hash. Any other save that leaves the package's file untouched is
+	// skipped for the same reason.
+	if ((ObjectSaveContext.GetSaveFlags() & SAVE_FromAutosave) != 0 || !ObjectSaveContext.IsUpdatingLoadedPath())
 	{
 		return;
 	}
@@ -392,6 +414,7 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 	case EStaleCheckPhase::BuildingList:
 	{
 		StaleCheckStartTime = FPlatformTime::Seconds();
+		ResetIdleGateForRun();
 
 		IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 		StaleCheckEntries.Reset();
@@ -749,6 +772,13 @@ bool UBlueprintAuditSubsystem::IsPlayInEditorActive()
 
 bool UBlueprintAuditSubsystem::IsSafeToLoadAssetsNow(FString& OutReason)
 {
+	const float ForceNotIdlePeriod = CVarDebugForceNotIdlePeriod.GetValueOnGameThread();
+	if (ForceNotIdlePeriod > 0.0f && FMath::Fmod(FPlatformTime::Seconds(), 2.0 * ForceNotIdlePeriod) < ForceNotIdlePeriod)
+	{
+		OutReason = TEXT("Fathom.Audit.Debug.ForceNotIdlePeriod is set");
+		return false;
+	}
+
 	if (IsPlayInEditorActive())
 	{
 		OutReason = TEXT("a PIE session is running");
@@ -801,13 +831,13 @@ bool UBlueprintAuditSubsystem::WaitForEditorIdle()
 		{
 			IdleWaitStartTime = Now;
 		}
-		else if (Now - IdleWaitStartTime >= MaxIdleWaitSeconds)
+		else if (Now - IdleWaitStartTime >= GetMaxIdleWaitSeconds())
 		{
 			bIdleGateBypassed = true;
 			UE_LOG(LogFathomUELink, Warning,
 				TEXT("Fathom: The editor has not gone idle after %.0fs (%s). Proceeding with the audit anyway. ")
 				TEXT("If this crashes, the asset is named in Saved/Fathom/quarantine.txt and skipped next launch."),
-				MaxIdleWaitSeconds, *Reason);
+				GetMaxIdleWaitSeconds(), *Reason);
 			return true;
 		}
 
@@ -824,7 +854,30 @@ bool UBlueprintAuditSubsystem::WaitForEditorIdle()
 		EditorIdleSince = Now;
 	}
 
-	return (Now - EditorIdleSince) >= IdleSettleSeconds;
+	if (Now - EditorIdleSince < IdleSettleSeconds)
+	{
+		return false;
+	}
+
+	// The give-up budget covers one continuous wait, not the whole run. Without
+	// this reset every short wait between entries added to the same total, and a
+	// long run bypassed the gate for good once that total passed the cap.
+	IdleWaitStartTime = 0.0;
+	return true;
+}
+
+void UBlueprintAuditSubsystem::ResetIdleGateForRun()
+{
+	IdleWaitStartTime = 0.0;
+	EditorIdleSince = 0.0;
+	LastIdleLogTime = 0.0;
+	bIdleGateBypassed = false;
+}
+
+double UBlueprintAuditSubsystem::GetMaxIdleWaitSeconds()
+{
+	const float Override = CVarDebugMaxIdleWaitSeconds.GetValueOnGameThread();
+	return Override > 0.0f ? static_cast<double>(Override) : DefaultMaxIdleWaitSeconds;
 }
 
 void UBlueprintAuditSubsystem::FilterUnloadableStaleEntries()
