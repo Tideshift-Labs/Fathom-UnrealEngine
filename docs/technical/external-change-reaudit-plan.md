@@ -1,0 +1,511 @@
+# External Change Re-Audit: Implementation Plan
+
+Status: proposal, revision 8. Plugin references use function names. Engine references are UE 5.7 line numbers unless a version is named.
+
+## Goal / Non-goals
+
+**Goal.** While the editor runs, detect auditable assets changed or created on disk by an external tool, and re-audit them in the background through the existing gated, paced, quarantine-protected pipeline. Provider-agnostic. Never write an audit whose content does not match its hash.
+
+**Non-goals.**
+
+- Source control hooks.
+- Reloading without the user asking.
+- Audit format or Rider changes. Rider hard-codes schema v16 (`BlueprintAuditService.cs:22`), so a bump is not free.
+- `v<N-1>` cleanup.
+- Commandlet, cook, and unattended runs.
+- **Cross-asset staleness of unchanged files.** A class-only change leaves an unchanged DataAsset's audit outdated with a matching hash. This is the second-worst outcome, and the tests call it out.
+
+## Background
+
+- **The hash is computed separately from the gather.** Every serializer computes `Hash:` on a worker from the file on disk, not from the bytes the gathered object came from. Any gap produces **old content with a new hash**, which looks fresh everywhere.
+- **Assets stay resident.** `RF_Standalone` keeps loaded assets in memory (`GarbageCollection.h:28`), and `LoadObject` returns the resident object.
+- **Nothing reloads externally changed packages.** Reloads come only from explicit actions (in-editor source control, Content Browser Reload, `PackageTools.ReloadPackage`), all through `UPackageTools::ReloadPackages(const TArray<UPackage*>&, ...)` (`PackageTools.cpp:835`).
+- **Editor loaders keep files open.** The zen loader is the default editor loader on 5.5-5.8 (`AsyncPackageLoader.cpp:226-233`). It creates a `FLinkerLoad` per package (`AsyncLoading2.cpp:6877`; `OpenReadPackage`, `LinkerLoad.cpp:1364`), and `DetachLinker` does not close the loader (`:6895-6910`).
+  - Windows `OpenRead` shares `FILE_SHARE_READ` plus `FILE_SHARE_DELETE` only when `file.allowdeleteopenfiles` is set (`WindowsPlatformFile.cpp:1441-1446`). That cvar exists on 5.7 and 5.8, is absent on 5.5 and 5.6, and is off by default.
+  - So an attached loader blocks external writes.
+  - The engine calls `ResetLoaders` on every loaded package before source control operations, whether or not it is open in an editor (`SourceControlHelpers.cpp:1131-1148`).
+- **Rider.**
+  - `GET /blueprint-audit` returns 409 for the whole listing if any entry is stale (`BlueprintAuditService.cs:137`).
+  - Source-missing or unreadable audits become Error entries in a 200 response (`:584-614`).
+  - `/blueprint-info` serves stale content with a banner.
+  - The commandlet runs only on the boot check or `/refresh`.
+  - Users without Rider have no fallback.
+
+## Existing bugs found
+
+| # | Bug | PR | Needs |
+|---|---|---|---|
+| 1 | The idle gate latches its bypass for the session after 120 s of cumulative stale-check time. | 2 | none |
+| 2 | Quick double save: the second save is dropped while the first write is in flight; the first worker hashes the second file. | 3 | none |
+| 3 | Autosave (`SAVE_FromAutosave`, `EditorServer.cpp:4662`) audits unsaved state. | 1 | none |
+| 4 | Resident content stamped with a fresh hash (every run kind). | 5 | 3, 4 |
+| 5 | Externally renamed or moved assets fail to load (`TryLoadAuditableAsset(const FString&)` builds `Pkg.ShortName`). | 4 | none |
+| 6 | Write lambdas capture `this` and can outlive `Deinitialize`. | 3 | none |
+| 7 | In-place writes (`FileHelper.cpp:672`) let readers see truncated audits. | 3 | none |
+| 8 | Audits already corrupted by bugs 2-4, 14 never self-correct. | 5 | 3 |
+| 9 | `OnAssetRemoved` deletes the audit even when the file reappears (`AssetRegistry.cpp:9149-9160`). | 5 | 4 |
+| 10 | `OnAssetRemoved`/`OnAssetRenamed` miss Blueprint-defined DataAsset classes (`AssetData.h:474-478`). | 5 | 4 |
+| 11 | **File locks (likely).** The startup audit loads stale assets and their hard dependencies; attached loaders may block external syncs on those files for the session. Confirmed from source; the live behaviour is a Step 0 check. | 3b | ships with 5 |
+| 12 | Fathom's hashing (`ComputeFileHash` via `FMD5Hash::HashFile`) opens files share-read-only and blocks unlinks during syncs. | 3 | none |
+| 13 | The commandlet has the same load-then-hash gap. | 6 | 3 |
+| 14 | `OnPackageSaved` audits every object in the package (`ForEachObjectWithPackage`), including nested instanced objects such as PCG subgraph instances (`PCGSubgraph.h:145-146`) and instanced DataAssets. These write to the package's audit path (`PCGGraphAuditor.cpp:539-541`), so whichever finishes last wins; `InFlightPackages` masks this only some of the time. | 3 | none |
+| 15 | **Rider side (cross-repo).** `BlueprintAuditService.cs:685-691` re-hashes every audited `.uasset` with `File.OpenRead` (`FileShare.Read`) on each GET, which blocks unlinks. Audit reads with `File.ReadAllText` (`:584`) likewise block Fathom's replace-move. Fix both: open with `FileShare.ReadWrite \| FileShare.Delete`. | Rider | none |
+
+Bugs 1, 2, 3, 5, 6, 7, 12 and 14 ship regardless of the feature.
+
+## Engine hooks
+
+### Trigger
+
+- Subscribe to `OnAssetsAdded` and `OnAssetsUpdatedOnDisk` (5.5 `IAssetRegistry.h:778`, `:802`; 5.7 `:926`, `:950`), plus the existing Removed and Renamed handlers. They broadcast on the game thread (`AssetRegistry.cpp:10613-10637`).
+- `FCA_Modified` emits `UpdatedOnDisk` for every asset found (`:8598-8601`, `:8723`, `:9162-9169`).
+- Delete then create gives `Removed` then `Added`, or a collapsed `Modified` (`:8476-8501`).
+- New directories are gathered (`:8710-8713`).
+- Events are dropped while `IsLoadingAssets()` (definition at `:5021-5024`).
+- Step 0 measures the gaps:
+  - `Added` on an existing path emits `Updated` only when tags change (`:8284-8290`);
+  - watcher overflow rescans with old mtimes (`:8821-8828`);
+  - the old side of a folder move (`:8108-8127`).
+
+### Disk data
+
+Registry data for resident packages is overlaid with memory (`:9090-9094`, `:7624-7631`). Fathom reads files itself with `IAssetRegistry::LoadPackageRegistryData(FArchive&, FLoadPackageRegistryData&)`, with `bGetDependencies = true` (5.5 `IAssetRegistry.h:928`, 5.6 `:1096`, 5.7 `:1103`, 5.8 `:1231`).
+
+- **Name.** The reader takes the summary's saved package name (`PackageReader.cpp:273-276`). Fathom rebuilds each `FAssetData` under the long package name derived from the file path, keeping the asset name, class and tags. The saved `AssetClassPath` is not relocated (`PackageReader.cpp:1838`).
+- **Dependencies** are unflagged (a safe superset). For renamed packages, unresolvable entries are ignored and registry hard dependencies are added. Import remapping on load only happens with `Package.Relocation` (default 0, `PackageRelocation.cpp:18-22`, `:36-45`; never for same-folder renames, `:30-34`). The "renamed" log line is Verbose.
+- **Read failure.** An empty `Data` means a failed read: it fails on missing, invalid or newer custom versions and on licensee mismatch (`PackageReader.cpp:208-257`). A valid package with no assets therefore retries and then parks, which is harmless.
+- **Threading.** The call is const and uses a local reader, the same code the gatherer runs off-thread. Fathom fetches `IAssetRegistry*` on the game thread. Fallback: run it on the game thread, paced.
+
+### Identity of a resident package
+
+- **`SavedHash`, 5.6+ non-legacy.** A hash of header plus exports (`SavePackage2.cpp:3211-3250`). It is stamped on linker creation (`LinkerLoad.cpp:1853`) and on loaded-path saves (`SavePackage2.cpp:3610-3619`). Low-risk exceptions: text-format saves, the header patcher, EditorDomain.
+- **5.5, and legacy files on 5.6+** (`Summary.GetFileVersionUE() < PACKAGE_SAVED_HASH`, `Core/Public/UObject/ObjectVersion.h:97`; the symbol is absent on 5.5). The value is the legacy GUID, which changes per save unless `SAVE_KeepGUID` (5.5 `SavePackage2.cpp:1207-1218`) and also changes on 5.5 autosaves.
+
+**Witness.** `OnEndLoadPackage` (5.5 `UObjectGlobals.h:3158`, 5.7 `:3339`, 5.8 `:3386`; ALT2 broadcast at `AsyncLoading2.cpp:11509`) records a `FLoadWitness` for every loaded package whose primary asset class (`FindAssetInPackage()`) is in the **witness class set**, from **any** root, engine content included. The witness class set is the auditable classes plus `UBlueprint`, `UUserDefinedStruct`, `UUserDefinedEnum`, `UMaterialInterface`, `UMaterialFunctionInterface`, `UBlackboardData`, `UDataTable`, and each extension's `WitnessClasses` (StateTree: `UStateTree`; PCG: `UPCGGraphInterface`):
+
+```
+TWeakObjectPtr<UPackage> Package;
+FAuditFileStat Stat;
+FIoHash SavedHash;
+FLinkerLoad* Linker;   // identity only, never dereferenced
+bool bRelinked;
+```
+
+- **Cost.** `FindAssetInPackage` and an `IsA` test per loaded package, plus a stat per match. A few thousand matches at map load is roughly 100 ms.
+- **Fathom's own loads.** The target is statted before and after the load. A dependency first loaded inside that call takes its pre-stat from the dependency-walk cache if it has one. If the post-stat differs, the witness is marked `bRelinked` (not dropped). A dependency with no pre-stat falls under the witness-window residual.
+- **`OnPackageSaved`** with `IsUpdatingLoadedPath()` creates or refreshes the witness and clears `bRelinked`, including for snapshot packages. This happens before `OnPackageSaved`'s `IsAuditablePackage` early return.
+- **Pre-init snapshot.** `Initialize` snapshots the resident packages in the witness class set (`TObjectIterator<UPackage>`), keyed by `UPackage*`, recording the live `SavedHash`, the stat, and `FindExistingLinkerForPackage`. "Pre-init" means membership in this set. `SetHasBeenEndLoaded` is not used: it is set before the broadcast (`AsyncLoading2.cpp:11505-11510`).
+- **First end-load.** A post-init end-load for a package with no witness that is not in the snapshot creates a fresh witness.
+
+**Relink.** ALT2 re-creates a linker for any imported package without one (`AsyncLoading2.cpp:6650-6656`, `:6867`) and re-stamps `SavedHash` without reserializing loaded exports. The end-load then fires again for the same `UPackage*` (`:10042`, `:11509`). This happens after any `ResetLoaders` (Fathom's, source control's, the Content Browser's) the next time something imports the package.
+
+When an end-load arrives for a `UPackage*` that already has a witness:
+
+- **Same `SavedHash` and same stat:** a benign relink. Keep the witness and update its recorded `Linker`.
+- **Different:** set `bRelinked`. A relinked package is unverifiable.
+
+An end-load for a snapshot package that has no post-init witness sets `bRelinked` on its snapshot entry and creates no fresh witness.
+
+Because the witness is never refreshed by a differing relink, clauses (a) and (b), which compare recorded values, fail correctly. Only (c) needed protection, so (c) accepts only if the current linker is the one recorded.
+
+**Open loader (clause c).** Accept when all hold:
+
+- Windows;
+- `FLinkerLoad::FindExistingLinkerForPackage(Pkg)` (5.5 `LinkerLoad.h:780`, 5.7 `:783`) equals the recorded linker (from the witness, or from the snapshot) and `HasLoader()`;
+- the recorded `SavedHash` equals `Pkg->GetSavedHash()`. That value is re-stamped on every linker creation (`LinkerLoad.cpp:1853`), so this defends against linker pointer reuse and against linkers created without an end-load (`EditorServer.cpp:5528`, `:5579`);
+- `file.allowdeleteopenfiles` is absent or off (checked at runtime);
+- EditorDomain is disabled (`[EditorDomain] EditorDomainEnabled`, `BaseEditor.ini:519`).
+
+**Pre-init residents and (c).** The snapshot records the linker, so (c) applies to them. This is sound because a loader attached since before `Initialize`, holding a share-read handle, means the file has not changed since that loader opened it, and the exports came from that loader.
+
+Residuals:
+
+- a `ResetLoaders`, an external change, and a relink all happening during editor startup before `Initialize`;
+- toggling `file.allowdeleteopenfiles` at runtime after share-delete opens.
+
+### Version table
+
+| API | 5.5 | 5.6 | 5.7 | 5.8 |
+|---|---|---|---|---|
+| `UPackage::GetSavedHash()` | `Package.h:814` (non-const) | `:919` | `:1051` | `:1049` |
+| `OnEndLoadPackage` | `UObjectGlobals.h:3158` | `:3266` | `:3339` | `:3386` |
+| `LoadPackageRegistryData(FArchive&, ...)` | `IAssetRegistry.h:928` | `:1096` | `:1103` | `:1231` |
+| `FindExistingLinkerForPackage`, `HasLoader` | `LinkerLoad.h:780`, `:270` | yes | `:783`, `:271` | yes |
+| `ResetLoaders(array)` | `TArrayView`, `Linker.h:712` | yes | `TConstArrayView`, `:694` | yes |
+| `IPlatformFile::OpenRead(const TCHAR*, EOpenReadFlags)` | `GenericPlatformFile.h:505` | yes | `:518` | yes |
+| `FArchiveFileReaderGeneric` (exported ctor) | yes | yes | `HAL/FileManagerGeneric.h:229` | yes |
+| `file.allowdeleteopenfiles` | absent | absent | `WindowsPlatformFile.cpp:37` | `:37` |
+| `PACKAGE_SAVED_HASH` | absent | yes | `ObjectVersion.h:97` | yes |
+
+- `PACKAGE_SAVED_HASH` use is guarded with `#if !UE_VERSION_OLDER_THAN(5, 6, 0)`. `UE_VERSION_NEWER_THAN_OR_EQUAL` is never used.
+- `ResetLoaders` is called with a `TArray<UObject*>`, which binds to both array-view overloads.
+
+## Design
+
+### PR1: autosave filter
+
+`OnPackageSaved` returns early on `GetSaveFlags() & SAVE_FromAutosave`. It also returns early on `!IsUpdatingLoadedPath()`, which is redundant for autosaves (`SavePackageUtilities.cpp:639`, `:650`) but covers other save-elsewhere paths.
+
+### PR2: idle gate
+
+- Also reset `IdleWaitStartTime` when `WaitForEditorIdle` returns true after the settle. The existing PIE reset stays. The bypass latches for the rest of the run.
+- `ResetIdleGateForRun()` clears `IdleWaitStartTime`, `EditorIdleSince`, `bIdleGateBypassed` and `LastIdleLogTime`. It is called on entering `BuildingList`.
+- Debug cvars:
+  - `Fathom.Audit.Debug.MaxIdleWaitSeconds` (float, 0 means 120);
+  - `Fathom.Audit.Debug.ForceNotIdlePeriod` (float, 0 means off): alternates "not idle" and "idle" every N seconds.
+
+### PR3: write path, shared reads, one audit per package
+
+**Reads (bug 12).** `FAuditFileUtils::OpenSharedReader(Path)`:
+
+- calls `IPlatformFile::GetPlatformPhysical().OpenRead(Path, EOpenReadFlags::AllowWrite | EOpenReadFlags::AllowDelete)`. Wrappers do not override the flags overload, and the base rejects `AllowDelete` (`GenericPlatformFile.cpp:497-502`);
+- on error, falls back to `OpenRead(Path, true)` and logs the fallback once;
+- wraps the handle in `FArchiveFileReaderGeneric`.
+
+`ComputeFileHash`, the worker read and dependency summary reads all go through it. Serializers keep their own hash: that second hash is what `ExpectedHash` checks.
+
+**One audit per package (bug 14).**
+
+- `OnPackageSaved` audits only `Package->FindAssetInPackage()`. If that returns null, it audits the first `IsAsset()` object that classifies as auditable and logs the others at Verbose. It dispatches once per package.
+- `InFlightPackages` and its checks are deleted.
+
+**Write.**
+
+- `FAuditWriteTask` becomes `{FName PackageName; FString OutputPath; TFunction<FString()> Serialize}`.
+- The dispatcher runs `Serialize()` on a worker, then calls the private `AuditWrite::WriteVerified(Content, Path, const FAuditWriteContext&)`.
+- **Context:** `{TSharedRef<FAuditWriteState>, uint32 Generation, FName Package, TOptional<FAuditFileStat> Stat, FString ExpectedHash}`.
+- **`FAuditWriteState`:** one lock, `TMap<FName, uint32> LatestGeneration`, `TArray<FName> Requeue` (filled from PR5, drained by PR5's `OnChangeTick`; unused before), `std::atomic<bool> bShuttingDown` (set only after `Deinitialize`'s 5 s wait times out).
+- **`FAuditFileStat`:** `{int64 Size; FDateTime ModificationTime}` at native resolution (100 ns on NTFS). Creation time is excluded: NTFS tunneling can restore it on replace. The Windows file ID is not included in v1. A same-size, same-mtime replace is caught by MD5 and `ExpectedHash` for entries; for witnesses it is a documented residual.
+- **Public/private split.** `FAuditWriteState`, `FAuditWriteContext` and `FAuditFileStat` stay Private. The public `BlueprintAuditSubsystem.h`, which PCG includes, forward-declares `struct FAuditWriteState` and a private `struct FExternalChangeState` (witnesses, deferrals, pending sets) and holds both through `TSharedPtr`, which tolerates incomplete types.
+
+**`WriteVerified`:**
+
+1. Write `<path>.<pid>.<counter>.tmp` outside the lock.
+2. Lock. Bail if shutting down or the generation is stale.
+3. If `ExpectedHash` is non-empty, it must equal `ReadStoredAuditHash(Content)`. The function takes the string; a file overload wraps it.
+4. If `Stat` is set, it must equal the current stat. This is the authority for on-save writes and an early-out for re-audits.
+5. Move, then unlock.
+6. Delete the tmp file on any bail.
+7. From PR5, requeue on a hash or stat mismatch or a failed move. A stale-generation rejection is never requeued.
+
+**Move.**
+
+- Windows: `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`, with `Windows/WindowsHWrapper.h` between `AllowWindowsPlatformTypes.h` and `HideWindowsPlatformTypes.h`.
+- Elsewhere: `IPlatformFile::MoveFile`.
+- `IFileManager::Move` is not atomic (`FileManagerGeneric.cpp:299-323`).
+- On `ERROR_SHARING_VIOLATION` or `ERROR_ACCESS_DENIED`: unlock, sleep 50 ms, re-lock, re-check the generation; up to 3 tries.
+
+**Callers without a context** (commandlet, manifest, skip report) get atomic, unverified writes.
+
+**Contexts.**
+
+- On-save: a new generation plus the post-save stat.
+- Startup re-audits: a generation plus `ExpectedHash` from `FStaleCheckEntry::CurrentHash` (added in this PR), filled by Phase 2.
+
+**Cleanup and debug.**
+
+- Startup `Done` deletes `*.md.*.tmp` and `*.json.*.tmp` under `Saved/Fathom` older than 10 minutes.
+- `Fathom.Audit.Debug.WriteDelayMs` sleeps at worker start, before `Serialize`.
+- ExpectedHash ABA is theoretical and noted only.
+- **PR3 alone.** An on-save write and a startup re-audit of the same package can collide. The newer generation wins; if its check fails, the audit stays stale until next launch, because there is no requeue before PR5.
+
+### PR3b: release Fathom's file locks (bug 11; merged after PR4, lands with PR5)
+
+**Reset set.** Packages that appear in `OnEndLoadPackage` contexts during Fathom's own `LoadObject` calls (including those inside `ReAuditStaleEntry`) or during `OnChangeTick`'s `ReloadPackages` for the notification, relinked ones included, that also:
+
+- have a linker now (`FindExistingLinkerForPackage`);
+- are `IsFullyLoaded()`;
+- have a primary asset class in the **witness class set** (the allowlist).
+
+This mirrors the engine's own source control path (`SourceControlHelpers.cpp:1131-1148`), which resets loaded packages regardless of open editors; `ResetLoaders` detaches linkers without unloading objects. No "resident before the call" tracking is needed.
+
+**Why an allowlist, not a bulk-data denylist.** `ResetLoaders` loads all bulk data before detaching (`LinkerManager.cpp:162`; the batched path is `:232`, `ParallelFor`), and `BulkDataLoaders` is private (`LinkerLoad.h:299-300`). A denylist misses plugin types (Groom, GeometryCollection, GeometryCache, NNE, `USparseVolumeTexture`, `UVectorFieldStatic`, `MapBuildData`). The allowlist types carry no large payloads. A per-linker bulk signal (package trailer, `BulkDataStartOffset`) is unverified and not used.
+
+**Call.** One `ResetLoaders(TArray<UObject*>)` per entry after the gather. Re-check `IsAsyncLoading()` immediately before calling. If loading is in flight, keep the set (as weak pointers) and retry next tick, to avoid the flush in `Linker.cpp:821-839`.
+
+**Residual.** Bug 11 stays open for non-allowlisted classes (textures, meshes, sounds, animations), which are what syncs replace most. The user sees the source control tool fail to update those files ("can't clobber", "unable to unlink") until the editor closes or an in-editor source control operation resets loaders. Step 0 counts them. Pass criterion: no editor handle on allowlisted files Fathom loaded. Non-allowlisted handles are reported, not failed.
+
+**Recommendation: ship PR3b with PR5.** Unlocking turns a loud failure (the sync cannot write a locked file) into a quiet one (the editor holds a stale resident copy). Only PR5's gate and notification handle the quiet case.
+
+### PR4: refactor plus `StartRun`
+
+- **`StartRun(EStaleCheckRunKind)`** (`Startup`, `Reaudit`, `Incremental`) is the only place that starts a run; it registers the ticker. `Initialize` calls `StartRun(Startup)`.
+- **Classifier.** `FStaleCheckClassifier::TryMakeEntry(const FAssetData&, const TSet<FTopLevelAssetPath>& BlueprintClasses, const TSet<FTopLevelAssetPath>& DataAssetClasses, FStaleCheckEntry&)` lives in `Private/Audit/StaleCheckClassifier.h`; tests include it. Order:
+  1. native non-DataAsset types;
+  2. extensions (if any extension's `IsHandledAsset` is true, stop there);
+  3. DataAsset fallback.
+- **Extension members:**
+  - `TFunction<bool(const FAssetData&, FStaleCheckEntry&)> MakeStaleCheckEntry`, which owns the `/Game/` filter so startup and incremental runs agree;
+  - `TArray<UClass*> WitnessClasses`.
+
+  `BuildStaleCheckList` is rebuilt on top of `MakeStaleCheckEntry`.
+- **`FStaleCheckEntry`** gains `FAssetData Asset` and `bool bForce` (the latter is used from PR5). All loads go through `TryLoadAuditableAsset(const FAssetData&)` (bug 5).
+- `ComputeStaleEntries` becomes a free function and checks an atomic cancel flag per file.
+- Entries are deduped by package; this may change the Phase 1 count.
+
+### PR5: the feature
+
+PR5 ships together with PR3b, as one PR or several that are never released separately.
+
+#### Dependency rule
+
+The walk checks **every resident package in the entry's hard-dependency closure that is in the witness class set**. It does not rely on a per-auditor list of classes read across packages, because such reads also happen at load time, outside the auditors. Examples:
+
+- `UPCGGraphInstance` `PostLoad` copies the parent graph's parameter layout and values (`PCGGraph.cpp:2332-2341`, `:2905-2930`), which `GatherInstanceData` prints.
+- `UCompositeDataTable::Serialize` preloads its parent tables (`CompositeDataTable.cpp:206-232`).
+
+Known reads that the witness class set therefore must cover:
+
+- super-class and parent CDOs (`BlueprintGraphAuditor.cpp:515`, `:952-956`);
+- row structs (`DataTableAuditor.cpp:19-48`);
+- material parents and functions (`MaterialAuditor.cpp:96-104`, `:303`);
+- Blackboards (`BehaviorTreeAuditor.cpp:351-375`, `:392-397`).
+
+The walk recurses through all hard dependencies, the same closure the load-guard check needs. Its cost is the closure size per entry, cached per batch.
+
+#### Worker read (all run kinds)
+
+1. Stat.
+2. MD5 through the shared reader.
+3. **If the hash mismatches or `bForce` is set:**
+   - read the summary into `FAuditPackageSummary{FPackageFileVersion FileVersionUE; FIoHash SavedHash; bool bValid}`. Valid means: the tag matches, `!IsFileVersionTooNew()`, `TotalHeaderSize <= size`, `PayloadTocOffset <= size` when greater than 0, and the last 4 bytes equal `PACKAGE_FILE_TAG` (the trailer footer, `PackageTrailer.h:562`).
+   - if valid, `Seek(0)` and call `LoadPackageRegistryData` on the same reader.
+4. Stat again.
+
+The result is stored in `FDiskPackageInfo{TArray<FAssetData> Assets; TArray<FName> Dependencies; FAuditPackageSummary Summary; FAuditFileStat Stat; bool bRenamed}` (`Private/Audit/AuditPackageRead.h`).
+
+**Classification** from disk `FAssetData`:
+
+- a redirector, or every asset resolving to a known non-auditable class: delete the audit;
+- an unknown class (a Blueprint class not yet in the registry, or a class path that moved): retry;
+- otherwise load by the disk object path.
+
+#### Gate (every run kind)
+
+The gate runs after the idle and compile gates and pacing. Loads start only once **no registry event of any kind** (before handler filtering) has arrived for 3 s, or once the run has waited 300 s for that gap (anti-starvation).
+
+Loading mid-sync after the cap is a documented residual. The stat brackets, the tail-tag check, `ExpectedHash`, and PR3b's reset contain it.
+
+1. **Retry** if the read failed, the summary is invalid, or the stat changed.
+2. **Resident** means `FindPackage` returns a package with the asset object or a linker.
+3. **Entry identity.** Accepted if the package is not dirty, not relinked, and any of these holds:
+   - (a) 5.6+, non-legacy, and the witness (or pre-init snapshot) `SavedHash` is non-zero and equals disk;
+   - (b) a post-init witness whose stat equals the current stat and whose `SavedHash` equals both the in-memory and disk values;
+   - (c) the open-loader clause.
+
+   Otherwise defer with reason `changed` (disk proves a difference) or `unverifiable`.
+4. **Dependency walk.** Closure traversal and `(package, stat)`-keyed summary reads are cached per batch. Identity verdicts are **not** cached across entries. Start from the disk dependencies, then follow registry `EDependencyQuery::Hard` transitively.
+   - **Load guard:** any package in `FAuditLoadGuard`'s unloadable set means skip (`skipped(load-guard)`). This catches a new hard reference to an existing unloadable package; `Initialize`'s closure and `ShouldSkipLoad` check only the package itself.
+   - **Identity:** check every resident closure package in the witness class set.
+     - (b) for a dependency is stat-only: witness stat equals current stat, and witness `SavedHash` equals in-memory.
+     - (c) needs no read.
+     - (a) reads the dependency's summary through `OpenSharedReader` on the game thread, cached by `(package, stat)`.
+     - A read failure is a retry, not a deferral.
+     - A failing dependency defers with `BlockingPackage = dep`.
+     - A dirty dependency defers with `dependency-dirty`, surfaced and never offered for reload. Step 0 counts it; if Blueprints dirtied on load make it common, it relaxes to the last witness, ignoring the dirty flag.
+5. **Load.** Before the call, `Entry.Asset` is replaced by the disk `FAssetData` (renamed). The subsystem wraps both core loads and `ReAuditStaleEntry` with the stat bracket and end-load capture. A stat change or a failed load is a retry.
+6. **Re-validate after load, before the gather.** End-load callbacks fire inside the load's flush (`AsyncLoading2.cpp:12039`, `:10225`). If any package in the walked closure became `bRelinked`, gained a new witness, or changed stat during the load, retry.
+7. **Gather and dispatch** with `ExpectedHash` and `Stat`. PR3b then resets.
+
+Each decision is logged at Verbose: `[reaudit] <pkg>: audited|deferred(changed|unverifiable|dependency-dirty, <blocking>)|skipped(load-guard)|retry(<n>)|parked(<reason>)`.
+
+| Engine / content | Post-init load | Pre-init resident, loader attached | Pre-init, no loader | Relinked with a different hash or stat |
+|---|---|---|---|---|
+| 5.6+ non-legacy | (a) or (b) | (a) | (a) | deferred |
+| 5.6+ legacy, 5.5 | (b) | (c) on Windows | deferred | deferred |
+
+#### Retry and parking
+
+- Every retry source (read failure, stat change, unknown class, failed load, write `Requeue`) re-adds the package to the next batch.
+- After 5 attempts it is parked and logged at `Log`.
+- The counter resets on a successful audit and on a new registry event.
+- A parked package is un-parked by `UpdatedOnDisk`, `Added`, `Removed`, or `Fathom.Reaudit`.
+
+#### Trigger and batch
+
+- **Handlers** run on the game thread only and append to pending sets that `OnChangeTick` drains. They keep auditable packages and any Blueprint package. A registry event for package X also requeues every deferral whose `BlockingPackage == X`.
+- **`OnAssetRemoved` and `OnAssetRenamed`** never delete directly and never test the class. They queue the old path when an audit exists there. At batch time:
+  - source absent: delete the audit;
+  - source present: classify normally (a redirector means delete).
+
+  With `Fathom.Audit.WatchExternalChanges 0`, today's immediate delete applies.
+- **`OnChangeTick`** (0.5 s, permanent) handles, when the state machine is `Idle`: a `Reaudit` request, then a reload request, then pending changes after a 3 s quiet gap or a 120 s cap (for hashing; loads use the gate's rule). It then calls `StartRun(Incremental)`.
+- **Load guard.** Each batch runs `IsLoadSafeBlueprintAsset` on changed Blueprints' disk data and seeds failures through `AddUnloadableSeed` (the existing closure). Taints are never removed in-session.
+- **Incremental `Done`:** no GC. The skip report and manifest are written only if the skip set changed. Batches of 25 or more run `SweepOrphanedAuditFilesInDir`, whose predicate becomes "registry has no assets **or** source file absent". Startup and `Reaudit` use the same predicate.
+
+#### Resolution and notification
+
+Hooks only record on the game thread:
+
+- `OnPackageReloaded` (`PostPackageFixup` names, requeued at `PostBatchPostGC`);
+- `OnPackageSaved` (clears deferrals blocked by that package);
+- `GetPostGarbageCollect` (rare under `RF_Standalone`);
+- registry events (above);
+- `OnEndLoadPackage` (witnesses).
+
+The deferral map is `TMap<FName, FDeferral{Reason, BlockingPackage}>`.
+
+**Notification.** One `SNotificationItem`, held by a member `TWeakPtr`, updated in place, dismissed when empty and on `Deinitialize`.
+
+- Text: "Fathom: N assets are loaded with content that changed on disk or cannot be verified. Reload"; `dependency-dirty` counts are listed separately.
+- It offers the distinct non-dirty blocking packages with reason `changed` or `unverifiable` (reloading a clean package is safe) whose disk `FAssetData` passes `IsLoadSafeBlueprintAsset`.
+- The button uses `CreateWeakLambda` and only sets a flag. `OnChangeTick` then calls `UPackageTools::ReloadPackages(Set, Err, Interactive)` and requeues the set's dependents. A direct call would be re-entrant through `LoadObject`'s slow-task Slate pump (`UObjectGlobals.cpp:2408-2413`).
+- The tooltip warns that saving overwrites the synced revision.
+
+The witness, the gate and the notification stay active with `WatchExternalChanges` at 0.
+
+#### `Fathom.Reaudit`, cancel, forced re-audit, Step 0
+
+- **`Fathom.Reaudit`** sets a flag. The run goes from `BuildingList` with the sweep, and clears parked state.
+- **Cancel** sets an atomic flag that the hash worker checks per file. It clears pending changes except removes, and keeps deferrals. A cancelled run writes the skip report and manifest, but no sweep and no marker.
+- **Forced re-audit (bug 8).**
+  - A missing or old `Saved/Fathom/writer-revision.txt` (constant `WriterRevision`) sets `bForce` on all startup entries. Forced entries get the full read and gate.
+  - The marker is written when that pass reaches `Done` uncancelled.
+  - Every entry not audited (deferred, load-guard skipped, parked, failed load, requeued) goes to `Saved/Fathom/forced-reaudit-pending.txt`. Later runs force only those and remove each once audited. Load-guard skips stay until no longer skipped.
+- **Step 0:**
+  - **Handle check:** `handle.exe` after the startup audit, with and without PR3b, by class.
+  - **Relink:** source control `ResetLoaders`, change the file, open a referencer; expect `deferred(unverifiable)`.
+  - **Benign relink:** the same without a change; expect witness kept, no deferral.
+  - **Rename:** external rename into another folder.
+  - **Deferral ratio** by reason.
+  - **Gap probes** (`LogAssetRegistry` Verbose plus Process Monitor) during `git checkout`, `[IO.File]::Replace`, a folder move, and Perforce or Plastic if available.
+
+#### CVars
+
+| Name | Type | Default | PR |
+|---|---|---|---|
+| `Fathom.Audit.WatchExternalChanges` | bool | true | 5 |
+| `Fathom.Audit.Debug.MaxIdleWaitSeconds` | float | 0 | 2 |
+| `Fathom.Audit.Debug.ForceNotIdlePeriod` | float | 0 | 2 |
+| `Fathom.Audit.Debug.WriteDelayMs` | int | 0 | 3 |
+
+### PR6 (optional, after Step 0)
+
+- **Diff load** (`DiffUtils::LoadPackageForDiff`, 5.7 `DiffUtils.h:369`). Needs package-name overrides in gathers and GC verification.
+- **Release of `RF_Standalone`**, default off. Known problems: attribution; skipped `UnloadPackages` cleanup (`PackageTools.cpp:471-597`); undo needs `PackageDirtyStateChangedEvent`; opened assets are not helped.
+- **Raw watcher**, if Step 0 shows gaps.
+- **Commandlet pre-load MD5** (bug 13).
+
+## Files to change
+
+| File | PR | Change |
+|---|---|---|
+| `Private/BlueprintAuditSubsystem.cpp`, `Public/BlueprintAuditSubsystem.h` | 1-5 | Autosave filter; idle gate and cvars; one-asset dispatch and removal of `InFlightPackages`; `WriteVerified` dispatch; PR3b reset; `StartRun`; worker read; gate; witness and relink; handlers; batch; retries; deferrals; notification; `Fathom.Reaudit`; forced re-audit (`WriterRevision`, both files). The header forward-declares `FAuditWriteState` and `FExternalChangeState` (held by `TSharedPtr`). `FStaleCheckEntry` gains `CurrentHash` (PR3), `Asset` and `bForce` (PR4). `Deinitialize` removes `OnChangeTick`, both registry events, `GetPostGarbageCollect`, `OnPackageReloaded`, `OnEndLoadPackage`, `Fathom.Reaudit`, and expires the notification. |
+| `Private/Audit/AuditWrite.h/.cpp` (new) | 3 | `FAuditWriteState`, `FAuditWriteContext`, `FAuditFileStat`, `WriteVerified`, atomic move, tmp sweep. |
+| `Private/Audit/StaleCheckClassifier.h/.cpp` (new) | 4 | `FStaleCheckClassifier`. |
+| `Private/Audit/AuditPackageRead.h/.cpp` (new) | 5 | `FAuditPackageSummary`, `FDiskPackageInfo`, read pipeline, rename handling. |
+| `Private/Audit/ExternalChangeState.h` (new) | 5 | Witnesses, deferrals, pending sets. |
+| `Public/Audit/AuditFileUtils.h`, `Private/Audit/AuditFileUtils.cpp` | 3 | `OpenSharedReader`, shared `ComputeFileHash`, `ReadStoredAuditHash(Content)`, atomic `WriteAuditFile`. |
+| `Public/Audit/AuditExtensionRegistry.h` | 3, 4 | `FAuditWriteTask{FName, OutputPath, Serialize}`; `MakeStaleCheckEntry`; `WitnessClasses`. |
+| `Public/Audit/AuditLoadGuard.h`, `Private/Audit/AuditLoadGuard.cpp` | 5 | `AddUnloadableSeed`, shared closure, skip-set change counter. |
+| StateTree and PCG module `.cpp` | 3, 4 | `Serialize` tasks with `FName(*Str)`; `MakeStaleCheckEntry` with the `/Game/` filter; cross-package classes; load by `FAssetData`. |
+| `Private/Tests/` | 3-5 | Automation tests below. |
+| Docs, `Fathom/CHANGELOG.md` | each | Per PR. Bug 15 is filed on the Rider repo. |
+
+## Edge cases
+
+| Case | Behaviour |
+|---|---|
+| Non-resident asset changed | Audited from disk. |
+| Resident, loader attached (Windows) | The external write fails at the lock. |
+| Resident changed or unverifiable, clean | Deferred and offered for reload. |
+| Relinked after a reset, unchanged | Witness kept; audited. |
+| Relinked after a reset, changed | `unverifiable`; offered for reload. |
+| Dirty resident or dirty dependency | Deferred, not offered; saving overwrites the synced revision. |
+| Dependency read mid-write | Retry, not deferral. |
+| Dependency reverted later | Its registry event requeues the blocked entries. |
+| Self-save | Hash matches, no load. |
+| File rewritten mid-run | Stat or `ExpectedHash` mismatch, then retry. |
+| Interrupted copy | Tail tag fails, retry, parked, un-parked by the next event. |
+| External rename or move | Disk data rebuilt under the real name; the old audit removed. |
+| Unknown class on disk | Retry; never deleted. |
+| Folder move | New side via `Added`; the old side via the sweep. |
+| New hard reference to an unloadable package | `skipped(load-guard)` before the load. |
+| Repaired Blueprint | Stays tainted until restart. |
+| Nested instanced objects on save | Ignored; one audit per package. |
+| Non-allowlisted dependencies loaded by Fathom | Stay locked (residual of bug 11). |
+| Registry watcher disabled | No events; `Fathom.Reaudit` hashes known files and classifies from disk; new files are invisible. |
+| Rider reading during a write | Never a missing or partial file. |
+| Hard kill mid-write | At most an old `.tmp`, swept after 10 minutes. |
+
+## Verification plan
+
+### Builds
+
+From the repo root:
+
+```powershell
+foreach ($e in 'D:\Epic\Engines\UE_5.5','D:\Epic\Engines\UE_5.6','C:\Epic\Engines\UE_5.7','D:\Epic\Engines\UE_5.8') {
+  & "$e\Engine\Build\BatchFiles\RunUAT.bat" BuildPlugin -Plugin="$PWD\FathomUELink.uplugin" `
+    -Package="C:\fbp\$(Split-Path $e -Leaf)" -TargetPlatforms=Win64 -Rocket
+}
+```
+
+- Run one at a time, with a short `-Package` path and no `-NoHostPlatform`.
+- Also build a real project with the plugin junctioned (`ue-version-compatibility.md:132`).
+- Automation: `UnrealEditor-Cmd <proj> -ExecCmds="Automation RunTests Fathom" -TestExit="Automation Test Queue Empty" -unattended -nullrhi -ReportExportPath=<dir>` (`ue-version-compatibility.md:128`).
+
+### Automation tests
+
+| Test | PR | Asserts |
+|---|---|---|
+| `Fathom.Audit.Write.Generation` | 3 | An older generation never overwrites a newer one and is not requeued. |
+| `Fathom.Audit.Write.ExpectedHash` | 3 | A mismatching `Hash:` is not written and the tmp file is deleted. |
+| `Fathom.Audit.Write.Atomic` | 3 | Replace over an existing file; the destination is always complete. |
+| `Fathom.Audit.StoredHash` | 3 | Parses `Hash:` from a string and handles it missing. |
+| `Fathom.Audit.SharedRead` (`#if PLATFORM_WINDOWS`) | 3 | A file held by `OpenSharedReader` can be deleted and renamed over. |
+| `Fathom.Audit.Classifier` | 4 | Native and derived classes, the extension stop, the DataAsset fallback, the `/Game/` filter. |
+| `Fathom.Audit.PackageSummary` | 5 | Valid, truncated-tail, and garbage files. |
+
+### Manual
+
+**Fixtures.** rev1, rev2 and rev3 of a DataAsset (string property), a Blueprint (variable default), a Blueprint DataAsset class, and a BehaviorTree with a Blackboard.
+
+**Content tests (C)** assert that the body has the on-disk marker, that `Hash:` equals `(Get-FileHash -Algorithm MD5 <uasset>).Hash.ToLower()`, and that the `[reaudit]` line matches. Run with `-LogCmds="LogFathomUELink Verbose"`.
+
+**Overwriting a resident asset** on Windows: use a package whose loader PR3b released, or 5.7+ with `file.allowdeleteopenfiles=1` in `[ConsoleVariables]` (clause (c) off). In-editor source control sync is not usable here because it reloads.
+
+| # | PR | Test |
+|---|---|---|
+| 1 | 1 | Dirty asset, wait for an autosave: no audit write. |
+| 2 | 2 | `ForceNotIdlePeriod 8`, `MaxIdleWaitSeconds 10`: progresses with no bypass. `ForceNotIdlePeriod 1000`: bypass after 10 s; restart the editor and confirm it is re-armed. After PR5, also in-session: after the bypass, `Fathom.Reaudit`, and the gate waits again. |
+| 3 | 3 | C. `WriteDelayMs 2000`, save twice quickly: final audit equals the final file. |
+| 4 | 3 | C. `WriteDelayMs`, a `File.ReadAllText` loop during writes: never missing or partial; converges to the final file. |
+| 5 | 3 | Hand-seed a `.tmp` dated 11 minutes ago and one dated now: startup sweeps only the old one. |
+| 6 | 3 | `git checkout` touching unloaded assets during Phase 2 hashing: no "unable to unlink" from Fathom's reads. |
+| 7 | 3 | C. Save a PCG graph with subgraph instances, and a DataAsset with an instanced DataAsset subobject: one audit, the top-level asset's. |
+| 8 | 3b | After the startup audit, `handle.exe` shows no handle on allowlisted files Fathom loaded; non-allowlisted handles are reported. |
+| 9 | 4 | C. Rename a `.uasset` file externally (new name, same folder) and restart: the new package is audited (bug 5). |
+| 10 | 5 | C. Precondition: fresh at startup, never loaded. Copy rev2 over: audited rev2. |
+| 11 | 5 | C. Resident asset (PR3b-released or cvar route), overwrite, `Fathom.Reaudit`: deferred; Reload: audited rev2. |
+| 12 | 5 | C. Legacy content (authored in 5.5, copied unsaved to 5.7): delete an unchanged resident asset's audit file, `Fathom.Reaudit`: audited via (b) or (c). On 5.5, `ResavePackages -KeepPackageGUIDOnSave` (5.5 `ContentCommandlets.cpp:972`) on a resident asset with no loader: deferred. |
+| 13 | 5 | C. Relink: source control revert of a dependency (`ResetLoaders`), change it externally, open a referencer, re-audit the referencer: `deferred(unverifiable)`. The same without a change: audited. |
+| 14 | 5 | C. External rename into another folder while running: audited under the new name, old audit removed. |
+| 15 | 5 | C. Registry watcher disabled (`AssetRegistry.DisableDirectoryWatcher=1`, 5.6+, restart): `Fathom.Reaudit` audits a modified known file with the correct class. |
+| 16 | 5 | C. `WriteDelayMs`, two external writes during a run: final rev3; never rev1 content with a rev2 hash. |
+| 17 | 5 | C. `[IO.File]::Replace` and `git checkout` on unloaded and resident assets; Perforce or Plastic if available. |
+| 18 | 5 | C. Change the Blueprint class and the DataAsset: the DataAsset is deferred under the class, then audited after Reload. Class-only change: outdated DataAsset audit with a matching hash (non-goal). Same for the BehaviorTree with a changed Blackboard. |
+| 19 | 5 | C. Add a hard reference to an already quarantined package: `skipped(load-guard)` before the load. |
+| 20 | 5 | C. Truncated `.uasset`: retries, parked; completing the copy un-parks and audits it. |
+| 21 | 5 | C. Removed then Added: audit persists. Redirector rename: old audit deleted. Folder move: old side swept by `Fathom.Reaudit`. External delete of a DataAsset whose class is a Blueprint: audit removed (bug 10). |
+| 22 | 5 | Forced re-audit: delete the marker with one changed resident asset. The marker is written after the pass; only that asset is pending; the next restart forces only it. |
+| 23 | 5 | Branch switch: `stat unit` and `LogStall` show no frame above the startup per-entry hitch; no load before the quiet gap; `Fathom.CancelAudit` works mid-hash and mid-processing. |
+| 24 | 5 | C. Rider: 200 with the rev2 marker after Reload; 409 while deferred; `/blueprint-info` banner. |
+| 25 | 5 | `WatchExternalChanges 0`: no event handling, immediate removal delete, `Fathom.Reaudit` works, and the gate still defers. |
+
+## Pushback and open questions
+
+- **Rejected: a bulk-data class denylist.** Replaced by an allowlist; the reasons are under PR3b.
+- **Not done: serializers reusing the worker MD5.** Their hash is what `ExpectedHash` verifies.
+- **Open:**
+  - extensions moving to `IsAuditablePackage`;
+  - deferrals in the manifest, Rider skipping its commandlet while the editor is up, and bug 15 (all cross-repo);
+  - load-guard rebuild on `Fathom.Reaudit`;
+  - whether `dependency-dirty` relaxes after Step 0.
+
+## Risks
+
+- **Old content with a new hash.** Guarded by the identity clauses with witness and relink rules, the dependency walk, stat and summary checks, and `ExpectedHash` under the lock. Remaining assumptions: the witness window (a change during another system's load), renamed-package dependencies, and clause (c)'s Step 0 confirmation.
+- **Locks.** Residual for non-allowlisted classes; measured in Step 0.
+- **Deferral ratio.** The notification answers it; Step 0 measures it.
+- **Game-thread cost.** End-load class tests and stats, dependency walks and summaries, batched `ResetLoaders`, and `LoadObject` under the existing gates.
