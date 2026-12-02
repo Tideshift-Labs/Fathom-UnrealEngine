@@ -57,6 +57,72 @@ namespace
 		}
 		return Result;
 	}
+
+	/** Always prefixed, which is what SetFileInformationByHandle renames want. */
+	FString ToVerbatimWin32Path(const FString& Path)
+	{
+		FString Result = ToWin32Path(Path);
+		if (!Result.StartsWith(TEXT("\\\\?\\")))
+		{
+			Result = Result.StartsWith(TEXT("\\\\"))
+				? TEXT("\\\\?\\UNC\\") + Result.RightChop(2)
+				: TEXT("\\\\?\\") + Result;
+		}
+		return Result;
+	}
+
+	/**
+	 * Rename with POSIX semantics (Windows 10 1709+, NTFS): the destination is
+	 * replaced even while a reader holds it open with share-delete, and that
+	 * reader keeps the old contents. MoveFileExW refuses while any handle is
+	 * open. The SDK hides these declarations behind _WIN32_WINNT, which UE sets
+	 * to an older version, so they are mirrored here.
+	 */
+	enum class EPosixRename : uint8 { Done, Unsupported, Error };
+
+	EPosixRename PosixRename(const FString& Tmp, const FString& Dest)
+	{
+		constexpr int32 FileRenameInfoExClass = 22; // FILE_INFO_BY_HANDLE_CLASS::FileRenameInfoEx
+		constexpr DWORD ReplaceIfExists = 0x1;      // FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+		constexpr DWORD PosixSemantics = 0x2;       // FILE_RENAME_FLAG_POSIX_SEMANTICS
+		struct FRenameInfoEx
+		{
+			DWORD Flags;
+			HANDLE RootDirectory;
+			DWORD FileNameLength;
+			WCHAR FileName[1];
+		};
+
+		const HANDLE Handle = ::CreateFileW(*ToVerbatimWin32Path(Tmp), DELETE | SYNCHRONIZE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (Handle == INVALID_HANDLE_VALUE)
+		{
+			return EPosixRename::Error;
+		}
+
+		const FString Target = ToVerbatimWin32Path(Dest);
+		const DWORD NameBytes = Target.Len() * sizeof(WCHAR);
+		TArray<uint8> Buffer;
+		Buffer.SetNumZeroed(sizeof(FRenameInfoEx) + NameBytes);
+		FRenameInfoEx* Info = reinterpret_cast<FRenameInfoEx*>(Buffer.GetData());
+		Info->Flags = ReplaceIfExists | PosixSemantics;
+		Info->RootDirectory = nullptr;
+		Info->FileNameLength = NameBytes;
+		FMemory::Memcpy(Info->FileName, *Target, NameBytes);
+
+		const BOOL bOk = ::SetFileInformationByHandle(Handle, static_cast<FILE_INFO_BY_HANDLE_CLASS>(FileRenameInfoExClass), Info, Buffer.Num());
+		const DWORD Error = bOk ? ERROR_SUCCESS : ::GetLastError();
+		::CloseHandle(Handle);
+		if (bOk)
+		{
+			return EPosixRename::Done;
+		}
+		// Older Windows, or a file system without POSIX renames (FAT, some shares).
+		const bool bUnsupported = Error == ERROR_INVALID_PARAMETER || Error == ERROR_NOT_SUPPORTED
+			|| Error == ERROR_INVALID_FUNCTION || Error == ERROR_INVALID_LEVEL;
+		::SetLastError(Error);
+		return bUnsupported ? EPosixRename::Unsupported : EPosixRename::Error;
+	}
 #endif
 
 	/**
@@ -67,7 +133,13 @@ namespace
 	EReplaceResult ReplaceFile(const FString& Tmp, const FString& Dest)
 	{
 #if PLATFORM_WINDOWS
-		if (::MoveFileExW(*ToWin32Path(Tmp), *ToWin32Path(Dest), MOVEFILE_REPLACE_EXISTING))
+		const EPosixRename Posix = PosixRename(Tmp, Dest);
+		if (Posix == EPosixRename::Done)
+		{
+			return EReplaceResult::Replaced;
+		}
+		if (Posix == EPosixRename::Unsupported
+			&& ::MoveFileExW(*ToWin32Path(Tmp), *ToWin32Path(Dest), MOVEFILE_REPLACE_EXISTING))
 		{
 			return EReplaceResult::Replaced;
 		}

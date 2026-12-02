@@ -186,7 +186,8 @@ bool FFathomAuditSharedReadTest::RunTest(const FString& Parameters)
 
 	TestEqual(TEXT("Hash matches the engine's"), FAuditFileUtils::ComputeFileHash(Other), LexToString(FMD5Hash::HashFile(*Other)));
 
-	// What a source control sync does to files Fathom is hashing.
+	// What a source control sync does to files Fathom is hashing, and what
+	// Fathom's own replace does to an audit a reader holds with share-delete.
 	TUniquePtr<FArchive> HeldReader = FAuditFileUtils::OpenSharedReader(Held);
 	TUniquePtr<FArchive> OtherReader = FAuditFileUtils::OpenSharedReader(Other);
 	if (!TestTrue(TEXT("Shared readers open"), HeldReader.IsValid() && OtherReader.IsValid()))

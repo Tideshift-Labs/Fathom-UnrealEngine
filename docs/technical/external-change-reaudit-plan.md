@@ -216,6 +216,7 @@ Residuals:
 - The on-save stat uses the save event's `PackageFileName` (so `.umap` works), and `SAVE_Async` saves wait for their file first.
 - `FAuditWriteState` has two locks: `GenerationLock` (the map, taken by the game thread) and `WriteLock` (final checks plus the replace, workers only). The `ExpectedHash` check runs before any temp file is written.
 - On Windows the stat is the raw NTFS last-write time (`GetFileAttributesExW`); `IFileManager::GetStatData` rounds to seconds. `MoveFileExW` gets UE's `\\?\` long-path normalization.
+- The replace is a POSIX-semantics rename (`SetFileInformationByHandle(FileRenameInfoEx, REPLACE_IF_EXISTS | POSIX_SEMANTICS)`), with `MoveFileExW` as the fallback where the file system does not support it. `MoveFileExW` fails with access denied while any handle is open on the destination, even one that allows share-delete, so on its own it would wait out the retries whenever a share-delete reader (Rider after bug 15) holds the audit. The `Fathom.Audit.SharedRead` test caught this.
 - Replace retries back off for about 1 s in total; a read-only destination fails at once.
 - `Requeue` is not added until PR5 needs it.
 - Known and accepted until PR5: a clean resident package whose file changed on disk is still audited from memory with the new hash (bug 4).
