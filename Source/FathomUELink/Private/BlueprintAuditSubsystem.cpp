@@ -314,7 +314,8 @@ void UBlueprintAuditSubsystem::OnPackageSaved(const FString& PackageFileName, UP
 	PackagesSavedDuringRun.Add(Package->GetFName());
 
 	// An async save may still be writing the file. The stat below must be the
-	// saved file's, or the write is rejected as changed.
+	// saved file's, or the write is rejected as changed. This waits for every
+	// pending async write, not just this package's; editor saves rarely use it.
 	if ((ObjectSaveContext.GetSaveFlags() & SAVE_Async) != 0)
 	{
 		UPackage::WaitForAsyncFileWrites();
@@ -724,7 +725,7 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		EndProgressNotification();
 
 		const double Elapsed = FPlatformTime::Seconds() - StaleCheckStartTime;
-		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check complete: %d scanned, %d re-audited, %d skipped, %d failed in %.2fs"),
+		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check complete: %d scanned, %d queued for re-audit, %d skipped, %d failed in %.2fs"),
 			StaleCheckEntries.Num(), StaleReAuditedCount, StaleSkippedCount, StaleFailedCount, Elapsed);
 
 		SweepOrphanedAuditFiles();
@@ -1104,6 +1105,11 @@ void UBlueprintAuditSubsystem::DispatchWrite(FAuditWriteTask&& Task, const FStri
 	{
 		return;
 	}
+	// The generation is keyed by package; unnamed tasks would supersede each other.
+	if (!ensureMsgf(!Task.PackageName.IsNone(), TEXT("Fathom: audit task for %s has no package name"), *Task.OutputPath))
+	{
+		return;
+	}
 
 	FAuditWriteContext Context(WriteState.ToSharedRef());
 	Context.Package = Task.PackageName;
@@ -1132,7 +1138,9 @@ void UBlueprintAuditSubsystem::DispatchWrite(FAuditWriteTask&& Task, const FStri
 				FPlatformProcess::Sleep(DelayMs / 1000.0f);
 			}
 
-			if (Context.State->bShuttingDown)
+			// Cheap early outs before serializing; WriteVerified checks both
+			// again under its lock.
+			if (Context.State->bShuttingDown || !Context.State->IsLatestGeneration(Context.Package, Context.Generation))
 			{
 				return;
 			}

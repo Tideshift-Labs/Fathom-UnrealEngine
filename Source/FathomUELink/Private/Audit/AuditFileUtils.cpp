@@ -346,8 +346,10 @@ FString FAuditFileUtils::ReadStoredAuditHash(const FString& AuditContent)
 
 FString FAuditFileUtils::ReadStoredAuditHashFromFile(const FString& AuditPath)
 {
+	// Shared, so an on-save replace of this audit is not blocked meanwhile.
+	TUniquePtr<FArchive> Reader = OpenSharedReader(AuditPath);
 	FString Content;
-	if (!FFileHelper::LoadFileToString(Content, *AuditPath))
+	if (!Reader || !FFileHelper::LoadFileToString(Content, *Reader))
 	{
 		return FString();
 	}

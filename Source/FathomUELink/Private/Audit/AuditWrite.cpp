@@ -80,8 +80,9 @@ namespace
 	 */
 	enum class EPosixRename : uint8 { Done, Unsupported, Error };
 
-	EPosixRename PosixRename(const FString& Tmp, const FString& Dest)
+	EPosixRename PosixRename(const FString& Tmp, const FString& Dest, DWORD& OutError)
 	{
+		OutError = ERROR_SUCCESS;
 		constexpr int32 FileRenameInfoExClass = 22; // FILE_INFO_BY_HANDLE_CLASS::FileRenameInfoEx
 		constexpr DWORD ReplaceIfExists = 0x1;      // FILE_RENAME_FLAG_REPLACE_IF_EXISTS
 		constexpr DWORD PosixSemantics = 0x2;       // FILE_RENAME_FLAG_POSIX_SEMANTICS
@@ -93,10 +94,13 @@ namespace
 			WCHAR FileName[1];
 		};
 
-		const HANDLE Handle = ::CreateFileW(*ToVerbatimWin32Path(Tmp), DELETE | SYNCHRONIZE,
+		// Held in locals so no temporary is freed between a call and GetLastError.
+		const FString Source = ToVerbatimWin32Path(Tmp);
+		const HANDLE Handle = ::CreateFileW(*Source, DELETE | SYNCHRONIZE,
 			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (Handle == INVALID_HANDLE_VALUE)
 		{
+			OutError = ::GetLastError();
 			return EPosixRename::Error;
 		}
 
@@ -111,16 +115,15 @@ namespace
 		FMemory::Memcpy(Info->FileName, *Target, NameBytes);
 
 		const BOOL bOk = ::SetFileInformationByHandle(Handle, static_cast<FILE_INFO_BY_HANDLE_CLASS>(FileRenameInfoExClass), Info, Buffer.Num());
-		const DWORD Error = bOk ? ERROR_SUCCESS : ::GetLastError();
+		OutError = bOk ? ERROR_SUCCESS : ::GetLastError();
 		::CloseHandle(Handle);
 		if (bOk)
 		{
 			return EPosixRename::Done;
 		}
 		// Older Windows, or a file system without POSIX renames (FAT, some shares).
-		const bool bUnsupported = Error == ERROR_INVALID_PARAMETER || Error == ERROR_NOT_SUPPORTED
-			|| Error == ERROR_INVALID_FUNCTION || Error == ERROR_INVALID_LEVEL;
-		::SetLastError(Error);
+		const bool bUnsupported = OutError == ERROR_INVALID_PARAMETER || OutError == ERROR_NOT_SUPPORTED
+			|| OutError == ERROR_INVALID_FUNCTION || OutError == ERROR_INVALID_LEVEL;
 		return bUnsupported ? EPosixRename::Unsupported : EPosixRename::Error;
 	}
 #endif
@@ -128,22 +131,29 @@ namespace
 	/**
 	 * Replace Dest with Tmp in one step, so a reader sees either the old file or
 	 * the new one, never a missing or partial one. IFileManager::Move deletes the
-	 * destination first, so it cannot be used here.
+	 * destination first, so it cannot be used here. (Not named ReplaceFile:
+	 * winbase.h defines that as a macro.)
 	 */
-	EReplaceResult ReplaceFile(const FString& Tmp, const FString& Dest)
+	EReplaceResult ReplaceAuditFile(const FString& Tmp, const FString& Dest)
 	{
 #if PLATFORM_WINDOWS
-		const EPosixRename Posix = PosixRename(Tmp, Dest);
+		DWORD Error = ERROR_SUCCESS;
+		const EPosixRename Posix = PosixRename(Tmp, Dest, Error);
 		if (Posix == EPosixRename::Done)
 		{
 			return EReplaceResult::Replaced;
 		}
-		if (Posix == EPosixRename::Unsupported
-			&& ::MoveFileExW(*ToWin32Path(Tmp), *ToWin32Path(Dest), MOVEFILE_REPLACE_EXISTING))
+		if (Posix == EPosixRename::Unsupported)
 		{
-			return EReplaceResult::Replaced;
+			// Convert first: freeing temporaries could clobber the last error.
+			const FString TmpW = ToWin32Path(Tmp);
+			const FString DestW = ToWin32Path(Dest);
+			if (::MoveFileExW(*TmpW, *DestW, MOVEFILE_REPLACE_EXISTING))
+			{
+				return EReplaceResult::Replaced;
+			}
+			Error = ::GetLastError();
 		}
-		const DWORD Error = ::GetLastError();
 		if (Error == ERROR_SHARING_VIOLATION)
 		{
 			return EReplaceResult::Busy;
@@ -273,7 +283,7 @@ bool AuditWrite::WriteVerified(const FString& Content, const FString& OutputPath
 				break;
 			}
 
-			const EReplaceResult Result = ReplaceFile(Tmp, OutputPath);
+			const EReplaceResult Result = ReplaceAuditFile(Tmp, OutputPath);
 			if (Result == EReplaceResult::Replaced)
 			{
 				break;
@@ -320,7 +330,7 @@ bool AuditWrite::WriteAtomic(const FString& Content, const FString& OutputPath)
 
 	for (int32 Attempt = 1; ; ++Attempt)
 	{
-		const EReplaceResult Result = ReplaceFile(Tmp, OutputPath);
+		const EReplaceResult Result = ReplaceAuditFile(Tmp, OutputPath);
 		if (Result == EReplaceResult::Replaced)
 		{
 			return true;
