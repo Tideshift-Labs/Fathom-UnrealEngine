@@ -255,19 +255,41 @@ This mirrors the engine's own source control path (`SourceControlHelpers.cpp:113
 - `ComputeStaleEntries` becomes a free function and checks an atomic cancel flag per file.
 - Entries are deduped by package; this may change the Phase 1 count.
 
-**As implemented (PR4).** Departures from the design above:
+**As implemented (PR4).** Departures from the design above, from one review round:
 
 - Extensions no longer append entries. Their `BuildStaleCheckList` became `GatherStaleCheckCandidates(IAssetRegistry&, TArray<FAssetData>&)`, which only lists candidates; every candidate then goes through the classifier. Core cannot find extension assets itself: `UPCGGraphInterface` derives from `UObject`, not `UDataAsset`.
+- `ReAuditStaleEntry` is removed from the extension API. `ProcessSingleStaleEntry` is the one load site for every entry: `TryLoadAuditableAsset(Entry.Asset, &bSkipped)`, where a load-guard skip counts as skipped, not failed. It then gathers through `MakeWriteTaskForObject`, which reaches extensions through `TryAuditSavedObject`. PR5's stat bracket, end-load capture and post-load re-validation, and PR3b's reset, wrap this one call.
+- `TryMakeEntry` returns `EStaleCheckClassification`:
+  - `Entry`;
+  - `NotAudited`: a known class that no stale-check auditor takes;
+  - `UnknownClass`: not in the run's class sets, and either unresolvable or resolving to a Blueprint or DataAsset subclass the sets have not caught up with;
+  - `Filtered`: an audited type excluded by the content-root filter, or an asset an extension claims but declines.
+- An entry whose `Asset` is invalid or whose package differs from `PackageName` is dropped with an `ensure`. This guards against a misbehaving extension.
 - Classifier step 2: the first extension whose `MakeStaleCheckEntry` accepts the asset wins; otherwise any extension whose `IsHandledAsset` is true stops the DataAsset fallback.
 - Steps 1 and 3 use `IsAuditablePackage` (`/Game/` plus project plugins), as before. The extensions' `MakeStaleCheckEntry` keep their stricter `/Game/`-only filter and their exact-class match.
-- Non-Blueprint native types match the exact class, as the old non-recursive queries did. So `UCompositeDataTable` still gets no startup entry, although on-save audits it. This inconsistency predates PR4 and is kept.
+- Non-Blueprint native types match the exact class, as the old non-recursive queries did. So `UCompositeDataTable` alone in a package still gets no startup entry, although on-save audits it. This inconsistency predates PR4 and is kept.
+- On-save and the stale re-audit share one selection, `FStaleCheckClassifier::SelectAuditedObject`: the main asset, then the first auditable top-level asset, then a Blueprint at any depth (a map's level script). After loading an entry, the re-audit audits the object this selects in the loaded package, not necessarily the entry's asset. Both paths therefore write the same content to the same file.
 - The class sets come from `GetDerivedClassNames` (`FStaleCheckClassifier::GetClassSets`), the same expansion that recursive `GetAssetsByClass` uses. Candidates come from the same per-type queries, in the same order.
-- Dedupe keeps the first-seen position. Ranking: `IsUAsset`, then `IsTopLevelAsset`, then first seen. Only auditable entries compete, which matches `OnPackageSaved`'s fallback to the first auditable asset.
-- `FStaleCheckEntry::FromAsset(FAssetData, EAuditAssetType)` (exported) fills the package, source and audit paths for core and extensions alike.
-- `StartRun(Incremental)` is rejected with an `ensure` until PR5 gives it an entry source. `Reaudit` runs the same flow as `Startup`, but nothing calls it yet.
-- `ComputeStaleEntries` returns the entries found so far when cancelled. Only `Deinitialize` sets the flag. `Fathom.CancelAudit` is unchanged and still acts only during `ProcessingStale`.
+- Dedupe keeps the first-seen position. Ranking: `IsUAsset`, then `IsTopLevelAsset`, then first seen. A dropped entry's `bForce` carries over to the kept one.
+- `FStaleCheckEntry::FromAsset` and `SetAsset` (both exported) fill the package, source and audit paths. `SetAsset` is for PR5's swap to the disk `FAssetData`.
+- `WitnessClasses` must be native classes; `RegisterExtension` drops a null or Blueprint class with an `ensure`.
+- `StartRun(Incremental)` is rejected with an `ensure` until PR5 gives it an entry source. `Reaudit` runs the same flow as `Startup`, but nothing calls it yet. The ticker's unexpected-phase branch also resets the handle, so it cannot block `StartRun`.
+- Phase 1's list is moved into the hash worker; `ScannedCount` keeps its size for the summary.
+- `ComputeStaleEntries` returns `FStaleHashResult{StaleEntries, bCancelled}`. On a cancel, `BackgroundHash` goes straight to `Done`, which skips both sweeps; the skip report and manifest are still written. Only `Deinitialize` sets the flag. `Fathom.CancelAudit` is unchanged: it acts only during `ProcessingStale` and still sweeps.
 - `TryLoadAuditableAsset(const FString&)` remains, for the commandlet's single-asset `-AssetPath` mode (out of scope). The subsystem and extensions load only by `FAssetData`.
 - The load-guard "Excluding N of M" percentage is now based on the deduped count.
+
+**Carried into PR5 from the PR4 review.**
+
+- **Narrow the delete rule.** `NotAudited` alone must not delete an audit, because on-save audits a wider set than startup classification:
+  - it matches by `Cast`, not exact class (a `UCompositeDataTable`);
+  - it audits extension types outside `/Game/` through `IsAuditablePackage`;
+  - it audits a map's level script Blueprint;
+  - a Blueprint DataAsset's class can arrive in the same sync as the asset.
+
+  Delete only for "redirector or source absent", or account for each of these cases. `UnknownClass` retries.
+- **Recompute `GetClassSets` per incremental batch.** A sync can add Blueprint classes.
+- **Re-run the load-guard Layer 1 scan, add-only, on `Reaudit`.** `FAuditLoadGuard::Initialize` is a no-op after its first call, so a newly synced Blueprint with no generated class would otherwise be loaded and assert. Incremental batches already plan `AddUnloadableSeed`.
 
 ### PR5: the feature
 
@@ -302,7 +324,7 @@ The result is stored in `FDiskPackageInfo{TArray<FAssetData> Assets; TArray<FNam
 
 **Classification** from disk `FAssetData`:
 
-- a redirector, or every asset resolving to a known non-auditable class: delete the audit;
+- a redirector, or the source file absent: delete the audit (not `NotAudited` alone; see "Carried into PR5" under PR4);
 - an unknown class (a Blueprint class not yet in the registry, or a class path that moved): retry;
 - otherwise load by the disk object path.
 

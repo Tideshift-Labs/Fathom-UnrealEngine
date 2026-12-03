@@ -1,5 +1,6 @@
 #include "Audit/AuditExtensionRegistry.h"
 #include "FathomUELinkModule.h"
+#include "UObject/Class.h"
 
 FAuditExtensionRegistry& FAuditExtensionRegistry::Get()
 {
@@ -9,6 +10,13 @@ FAuditExtensionRegistry& FAuditExtensionRegistry::Get()
 
 void FAuditExtensionRegistry::RegisterExtension(FExtension&& Extension)
 {
+	Extension.WitnessClasses.RemoveAll([&Extension](const UClass* Class)
+	{
+		return !ensureMsgf(Class != nullptr && !Class->HasAnyClassFlags(CLASS_CompiledFromBlueprint),
+			TEXT("Fathom: extension '%s' lists a null or Blueprint witness class; only native classes are allowed"),
+			*Extension.Name.ToString());
+	});
+
 	UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Registered audit extension '%s'"), *Extension.Name.ToString());
 	Extensions.Add(MoveTemp(Extension));
 }

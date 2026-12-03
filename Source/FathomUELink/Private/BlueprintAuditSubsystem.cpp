@@ -126,20 +126,36 @@ namespace
 	}
 
 	/**
+	 * The audit for a package, of the object on-save and the stale re-audit
+	 * both select, so the two always write the same content to the same file.
+	 */
+	TOptional<FAuditWriteTask> MakeWriteTaskForPackage(UPackage* Package, UObject*& OutAudited)
+	{
+		TOptional<FAuditWriteTask> Task;
+		OutAudited = FStaleCheckClassifier::SelectAuditedObject(Package, [&Task](UObject* Object)
+		{
+			Task = MakeWriteTaskForObject(Object);
+			return Task.IsSet();
+		});
+		return Task;
+	}
+
+	/**
 	 * Phase 2, on a worker: the entries whose source hash differs from the
 	 * hash stored in their audit. Takes everything by value so it shares nothing
-	 * with the subsystem. Stops at the next file once bCancel is set, returning
-	 * what it found so far.
+	 * with the subsystem. Stops at the next file once bCancel is set.
 	 */
-	TArray<FStaleCheckEntry> ComputeStaleEntries(TArray<FStaleCheckEntry> Entries, TSharedRef<std::atomic<bool>> bCancel)
+	FStaleHashResult ComputeStaleEntries(TArray<FStaleCheckEntry> Entries, TSharedRef<std::atomic<bool>> bCancel)
 	{
-		TArray<FStaleCheckEntry> StaleResults;
+		FStaleHashResult Result;
+		TArray<FStaleCheckEntry>& StaleResults = Result.StaleEntries;
 
 		for (FStaleCheckEntry& Entry : Entries)
 		{
 			if (bCancel->load(std::memory_order_relaxed))
 			{
 				UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Stale check hashing cancelled"));
+				Result.bCancelled = true;
 				break;
 			}
 
@@ -162,7 +178,7 @@ namespace
 			}
 		}
 
-		return StaleResults;
+		return Result;
 	}
 }
 
@@ -311,43 +327,11 @@ void UBlueprintAuditSubsystem::OnPackageSaved(const FString& PackageFileName, UP
 		return;
 	}
 
-	// One audit per package, for its primary asset. Nested objects (PCG subgraph
-	// instances, instanced DataAssets) would otherwise each write to the same
-	// audit path, and whichever finished last would win.
-	UObject* const Primary = Package->FindAssetInPackage();
-	UObject* Audited = Primary;
-	TOptional<FAuditWriteTask> Task = Primary ? MakeWriteTaskForObject(Primary) : TOptional<FAuditWriteTask>();
-
-	// No auditable primary asset: take the first auditable top-level asset.
-	if (!Task.IsSet())
-	{
-		ForEachObjectWithPackage(Package, [&Task, &Audited, Primary](UObject* Object)
-		{
-			if (Object != Primary && Object->IsAsset())
-			{
-				Task = MakeWriteTaskForObject(Object);
-				Audited = Object;
-			}
-			return !Task.IsSet();
-		}, /*bIncludeNestedObjects*/ false);
-	}
-
-	// Still nothing: a map's level script Blueprint lives inside its level, and
-	// has always been audited on save. Only Blueprints, so that instanced objects
-	// on placed actors (PCG graph instances, for one) cannot take its place.
-	if (!Task.IsSet())
-	{
-		ForEachObjectWithPackage(Package, [&Task, &Audited](UObject* Object)
-		{
-			if (Object->IsA<UBlueprint>())
-			{
-				Task = MakeWriteTaskForObject(Object);
-				Audited = Object;
-			}
-			return !Task.IsSet();
-		});
-	}
-
+	// One audit per package. Nested objects (PCG subgraph instances, instanced
+	// DataAssets) would otherwise each write to the same audit path, and
+	// whichever finished last would win.
+	UObject* Audited = nullptr;
+	TOptional<FAuditWriteTask> Task = MakeWriteTaskForPackage(Package, Audited);
 	if (!Task.IsSet())
 	{
 		return;
@@ -451,6 +435,8 @@ bool UBlueprintAuditSubsystem::StartRun(EStaleCheckRunKind Kind)
 
 	RunKind = Kind;
 	RunCancelFlag = MakeShared<std::atomic<bool>>(false);
+	bRunCancelled = false;
+	ScannedCount = 0;
 	StaleCheckPhase = EStaleCheckPhase::WaitingForRegistry;
 	StaleCheckTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
 		FTickerDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::OnStaleCheckTick));
@@ -488,14 +474,16 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 
 		BuildStaleCheckList(AssetRegistry);
 
-		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check Phase 1 complete: %d assets to check"), StaleCheckEntries.Num());
+		ScannedCount = StaleCheckEntries.Num();
+		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check Phase 1 complete: %d assets to check"), ScannedCount);
 
 		// Dispatch Phase 2 to a background thread: hash comparison
 		Phase2Future = Async(EAsyncExecution::ThreadPool,
-			[Entries = StaleCheckEntries, bCancel = RunCancelFlag.ToSharedRef()]() mutable
+			[Entries = MoveTemp(StaleCheckEntries), bCancel = RunCancelFlag.ToSharedRef()]() mutable
 			{
 				return ComputeStaleEntries(MoveTemp(Entries), MoveTemp(bCancel));
 			});
+		StaleCheckEntries.Reset();
 
 		StaleCheckPhase = EStaleCheckPhase::BackgroundHash;
 		return true;
@@ -508,13 +496,24 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 			return true; // keep polling
 		}
 
-		StaleEntries = Phase2Future.Get();
+		FStaleHashResult HashResult = Phase2Future.Get();
+		StaleEntries = MoveTemp(HashResult.StaleEntries);
 		StaleProcessIndex = 0;
 		StaleReAuditedCount = 0;
 		StaleFailedCount = 0;
 		StaleSkippedCount = 0;
 		AssetsSinceGC = 0;
 		TickFrameCounter = 0;
+
+		// A partial list must not be processed or swept as if it were complete.
+		if (HashResult.bCancelled)
+		{
+			UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check cancelled while hashing"));
+			bRunCancelled = true;
+			StaleEntries.Reset();
+			StaleCheckPhase = EStaleCheckPhase::Done;
+			return true;
+		}
 
 		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check Phase 2 complete: %d stale asset(s) to re-audit"), StaleEntries.Num());
 
@@ -579,11 +578,14 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 
 		const double Elapsed = FPlatformTime::Seconds() - StaleCheckStartTime;
 		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check complete: %d scanned, %d queued for re-audit, %d skipped, %d failed in %.2fs"),
-			StaleCheckEntries.Num(), StaleReAuditedCount, StaleSkippedCount, StaleFailedCount, Elapsed);
+			ScannedCount, StaleReAuditedCount, StaleSkippedCount, StaleFailedCount, Elapsed);
 
-		SweepOrphanedAuditFiles();
-		AuditWrite::SweepStaleTempFiles(
-			FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Fathom")), FTimespan::FromMinutes(10.0));
+		if (!bRunCancelled)
+		{
+			SweepOrphanedAuditFiles();
+			AuditWrite::SweepStaleTempFiles(
+				FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Fathom")), FTimespan::FromMinutes(10.0));
+		}
 
 		// Tell the user what was left out, and why. A silently absent audit file
 		// is indistinguishable from a Fathom bug.
@@ -599,6 +601,9 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 	}
 
 	default:
+		// Unregistering here must also free StartRun for the next run.
+		StaleCheckPhase = EStaleCheckPhase::Idle;
+		StaleCheckTickerHandle.Reset();
 		return false;
 	}
 }
@@ -752,7 +757,7 @@ void UBlueprintAuditSubsystem::BuildStaleCheckList(IAssetRegistry& AssetRegistry
 	}
 
 	// An extension type can also be a DataAsset, so the same asset can be a
-	// candidate twice.
+	// candidate twice. Only a shortcut: DedupeByPackage collapses duplicates anyway.
 	TSet<FSoftObjectPath> Seen;
 	Seen.Reserve(Candidates.Num());
 	for (const FAssetData& Asset : Candidates)
@@ -765,7 +770,7 @@ void UBlueprintAuditSubsystem::BuildStaleCheckList(IAssetRegistry& AssetRegistry
 		}
 
 		FStaleCheckEntry Entry;
-		if (FStaleCheckClassifier::TryMakeEntry(Asset, BlueprintClasses, DataAssetClasses, Entry))
+		if (FStaleCheckClassifier::TryMakeEntry(Asset, BlueprintClasses, DataAssetClasses, Entry) == EStaleCheckClassification::Entry)
 		{
 			StaleCheckEntries.Add(MoveTemp(Entry));
 		}
@@ -834,51 +839,34 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 		return;
 	}
 
-	TOptional<FAuditWriteTask> Task;
-	switch (StaleEntry.AssetType)
+	// The one load site for every entry, extensions included: they gather
+	// through TryAuditSavedObject.
+	bool bSkipped = false;
+	UObject* const Loaded = FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.Asset, &bSkipped);
+	if (bSkipped)
 	{
-	case EAuditAssetType::Blueprint:
-	case EAuditAssetType::ControlRig:
-	case EAuditAssetType::DataTable:
-	case EAuditAssetType::DataAsset:
-	case EAuditAssetType::UserDefinedStruct:
-	case EAuditAssetType::Material:
-	case EAuditAssetType::BehaviorTree:
-	{
-		UObject* Loaded = FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.Asset);
-		if (!Loaded)
-		{
-			++StaleFailedCount;
-			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load %s for re-audit"), *PackageName);
-			return;
-		}
-		Task = MakeWriteTaskForObject(Loaded);
-		break;
+		UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Skipping re-audit of %s, it cannot be safely loaded. See Saved/Fathom/skipped.md."), *PackageName);
+		++StaleSkippedCount;
+		return;
 	}
-	default:
+	if (!Loaded)
 	{
-		for (const auto& Ext : FAuditExtensionRegistry::Get().GetExtensions())
-		{
-			if (Ext.ReAuditStaleEntry)
-			{
-				Task = Ext.ReAuditStaleEntry(StaleEntry);
-				if (Task.IsSet())
-				{
-					break;
-				}
-			}
-		}
-		break;
-	}
+		++StaleFailedCount;
+		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load %s for re-audit"), *PackageName);
+		return;
 	}
 
+	// The object on-save would pick, which need not be the entry's asset.
+	UObject* Audited = nullptr;
+	TOptional<FAuditWriteTask> Task = MakeWriteTaskForPackage(Loaded->GetPackage(), Audited);
 	if (!Task.IsSet())
 	{
 		++StaleFailedCount;
-		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: No handler for stale asset %s (type %d)"),
-			*PackageName, static_cast<int32>(StaleEntry.AssetType));
+		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: No auditor for stale asset %s (type %d)"),
+			*StaleEntry.Asset.GetObjectPathString(), static_cast<int32>(StaleEntry.AssetType));
 		return;
 	}
+	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Re-auditing %s"), *Audited->GetPathName());
 
 	// The audit is only valid for the file Phase 2 found stale. If the file has
 	// changed since, the serializer's Hash: line no longer matches and the write

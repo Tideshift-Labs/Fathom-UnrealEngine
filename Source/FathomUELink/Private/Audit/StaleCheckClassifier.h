@@ -5,7 +5,37 @@
 #include "UObject/TopLevelAssetPath.h"
 
 class IAssetRegistry;
+class UPackage;
 struct FStaleCheckEntry;
+
+/** The stale-check classifier's verdict on one asset. */
+enum class EStaleCheckClassification : uint8
+{
+	/** Audited: the entry was filled in. */
+	Entry,
+
+	/**
+	 * The class is known and no stale-check auditor takes it. Not on its own a
+	 * reason to delete an audit: on-save audits a wider set. It casts where this
+	 * matches exactly (a UCompositeDataTable), audits extension types outside
+	 * /Game/ through IsAuditablePackage, audits a map's level script Blueprint,
+	 * and a Blueprint DataAsset's class can arrive in the same sync as the asset.
+	 */
+	NotAudited,
+
+	/**
+	 * The class is not in this run's class sets and does not resolve to a
+	 * loaded class: typically a Blueprint class the registry has not seen yet,
+	 * or a class from a module that is not loaded. Worth retrying, not deleting.
+	 */
+	UnknownClass,
+
+	/**
+	 * An audited type excluded by a filter: a package outside the auditable
+	 * roots, or an asset an extension claims but declines (by path or class).
+	 */
+	Filtered
+};
 
 /**
  * Decides from registry data alone whether an asset gets a stale-check entry,
@@ -17,7 +47,8 @@ struct FStaleCheckClassifier
 	/**
 	 * The registry's subclasses of UBlueprint and of UDataAsset, each including
 	 * the class itself. Blueprint-generated classes are included, which
-	 * FAssetData::IsInstanceOf cannot see.
+	 * FAssetData::IsInstanceOf cannot see. A snapshot: recompute it for every
+	 * batch, since a sync can add Blueprint classes.
 	 */
 	static void GetClassSets(IAssetRegistry& AssetRegistry,
 		TSet<FTopLevelAssetPath>& OutBlueprintClasses, TSet<FTopLevelAssetPath>& OutDataAssetClasses);
@@ -31,17 +62,26 @@ struct FStaleCheckClassifier
 	 *    asset any extension's IsHandledAsset claims stops here either way;
 	 * 3. any other DataAsset class.
 	 * Steps 1 and 3 accept only auditable packages; extensions apply their own
-	 * filter. OutEntry is written only when this returns true.
+	 * filter. OutEntry is written only for Entry.
 	 */
-	static bool TryMakeEntry(const FAssetData& Asset,
+	static EStaleCheckClassification TryMakeEntry(const FAssetData& Asset,
 		const TSet<FTopLevelAssetPath>& BlueprintClasses, const TSet<FTopLevelAssetPath>& DataAssetClasses,
 		FStaleCheckEntry& OutEntry);
 
 	/**
 	 * Keep one entry per package, as on-save audits one asset per package. The
 	 * package's main asset (named after the package) wins, then a top-level
-	 * asset, then the first seen. Order of first appearance is kept. Returns the
-	 * number of entries removed.
+	 * asset, then the first seen. Order of first appearance is kept, and a
+	 * dropped entry's bForce carries over. Returns the number of entries removed.
 	 */
 	static int32 DedupeByPackage(TArray<FStaleCheckEntry>& Entries);
+
+	/**
+	 * The object a package's audit is written for, shared by on-save and the
+	 * stale re-audit so both write the same content to the same file.
+	 * TryAudit is offered, in order: the package's main asset; each other
+	 * top-level asset; each Blueprint at any depth (a map's level script). The
+	 * first it returns true for is returned, or null.
+	 */
+	static UObject* SelectAuditedObject(UPackage* Package, TFunctionRef<bool(UObject*)> TryAudit);
 };

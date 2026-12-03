@@ -128,34 +128,6 @@ void FFathomUELinkStateTreeModule::StartupModule()
 		return true;
 	};
 
-	// --- ReAuditStaleEntry: re-audit a stale StateTree ---
-	Ext.ReAuditStaleEntry = [](const FStaleCheckEntry& StaleEntry) -> TOptional<FAuditWriteTask>
-	{
-		if (StaleEntry.AssetType != EAuditAssetType::StateTree)
-		{
-			return {};
-		}
-
-		UStateTree* ST = Cast<UStateTree>(FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.Asset));
-		if (!ST)
-		{
-			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load StateTree %s for re-audit"), *StaleEntry.PackageName);
-			return {};
-		}
-
-		FStateTreeAuditData Data = FStateTreeAuditor::GatherData(ST);
-
-		FAuditWriteTask Task;
-		Task.PackageName = FName(*Data.PackageName);
-		Task.OutputPath = Data.OutputPath;
-		Task.Serialize = [MovedData = MoveTemp(Data)]()
-		{
-			return FStateTreeAuditor::SerializeToMarkdown(MovedData);
-		};
-
-		return Task;
-	};
-
 	// --- IsHandledAsset: asset type check for delete/rename ---
 	Ext.IsHandledAsset = [](const FAssetData& AssetData) -> bool
 	{

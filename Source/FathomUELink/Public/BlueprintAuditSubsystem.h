@@ -77,6 +77,16 @@ struct FStaleCheckEntry
 
 	/** An entry for a registry asset, with its package, source and audit paths filled in. */
 	static FATHOMUELINK_API FStaleCheckEntry FromAsset(const FAssetData& InAsset, EAuditAssetType InAssetType);
+
+	/** Point the entry at another asset, such as the same package's data read from disk, and refresh the paths. */
+	FATHOMUELINK_API void SetAsset(const FAssetData& InAsset);
+};
+
+/** Phase 2's result. A cancelled hash returns a partial list, which must never be treated as complete. */
+struct FStaleHashResult
+{
+	TArray<FStaleCheckEntry> StaleEntries;
+	bool bCancelled = false;
 };
 
 /**
@@ -232,7 +242,13 @@ private:
 
 	/** Set to stop the current run's Phase 2 hashing at the next file. Fresh per run. */
 	TSharedPtr<std::atomic<bool>> RunCancelFlag;
+
+	/** Phase 2 stopped early. Done then skips the sweeps, which assume a complete run. */
+	bool bRunCancelled = false;
+
+	/** Phase 1's list. Moved to the Phase 2 worker; ScannedCount keeps its size for the summary. */
 	TArray<FStaleCheckEntry> StaleCheckEntries;
+	int32 ScannedCount = 0;
 	TArray<FStaleCheckEntry> StaleEntries;
 	int32 StaleProcessIndex = 0;
 	int32 StaleReAuditedCount = 0;
@@ -279,7 +295,7 @@ private:
 	IConsoleObject* CancelAuditCommand = nullptr;
 
 	/** Phase 2: background future that computes hashes and returns stale entries. */
-	TFuture<TArray<FStaleCheckEntry>> Phase2Future;
+	TFuture<FStaleHashResult> Phase2Future;
 
 	// --- Background write tracking ---
 	TArray<TFuture<void>> PendingFutures;

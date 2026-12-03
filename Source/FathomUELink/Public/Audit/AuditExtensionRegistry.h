@@ -36,10 +36,10 @@ struct FATHOMUELINK_API FAuditWriteTask
  * Loading rule for extension authors: never call LoadObject or
  * FAssetData::GetAsset directly. Route every load through
  * FAuditLoadGuard::TryLoadAuditableAsset. Some user assets terminate the process
- * inside LoadObject, and only a pre-load check can prevent it. Stale-check
- * entries made by MakeStaleCheckEntry are filtered centrally, so
- * ReAuditStaleEntry never receives a known-unloadable package, but BatchAudit
- * scans the registry itself and must use the guard.
+ * inside LoadObject, and only a pre-load check can prevent it. The subsystem
+ * loads stale-check entries itself and gathers them through
+ * TryAuditSavedObject, so extensions never load for the stale check, but
+ * BatchAudit scans the registry itself and must use the guard.
  */
 struct FATHOMUELINK_API FAuditExtensionRegistry
 {
@@ -55,7 +55,7 @@ struct FATHOMUELINK_API FAuditExtensionRegistry
 		TFunction<void(IAssetRegistry&, int32& OutSuccess, int32& OutFail, int32& OutSkip)> BatchAudit;
 
 		/**
-		 * On-save: attempt to handle a saved object. Gather data on the game
+		 * On-save and stale re-audit: attempt to handle a saved or loaded object. Gather data on the game
 		 * thread and return an FAuditWriteTask whose Serialize closure captures
 		 * the gathered POD for background serialization.
 		 * Return empty if the object is not handled by this extension.
@@ -78,13 +78,6 @@ struct FATHOMUELINK_API FAuditExtensionRegistry
 		TFunction<bool(const FAssetData&, FStaleCheckEntry&)> MakeStaleCheckEntry;
 
 		/**
-		 * Stale re-audit: load and re-audit a single stale entry. Load
-		 * StaleEntry.Asset, never a path built from the package name.
-		 * Return empty if this entry's asset type is not handled.
-		 */
-		TFunction<TOptional<FAuditWriteTask>(const FStaleCheckEntry&)> ReAuditStaleEntry;
-
-		/**
 		 * Asset type check for delete/rename cleanup.
 		 * Return true if the given asset data is of a type this extension handles.
 		 * The stale-check classifier also stops at an asset this returns true for,
@@ -95,7 +88,8 @@ struct FATHOMUELINK_API FAuditExtensionRegistry
 		/**
 		 * Classes whose assets the audits read across packages (an extension's
 		 * own asset base classes included), for verifying loaded content against
-		 * disk. Nothing reads it yet.
+		 * disk. Nothing reads it yet. Native classes only: a Blueprint class can be
+		 * unloaded or recompiled, and RegisterExtension drops one with an ensure.
 		 */
 		TArray<UClass*> WitnessClasses;
 	};

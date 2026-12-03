@@ -12,16 +12,23 @@
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "StructUtils/UserDefinedStruct.h"
+#include "UObject/Package.h"
+#include "UObject/UObjectHash.h"
 
 FStaleCheckEntry FStaleCheckEntry::FromAsset(const FAssetData& InAsset, EAuditAssetType InAssetType)
 {
 	FStaleCheckEntry Entry;
-	Entry.Asset = InAsset;
-	Entry.PackageName = InAsset.PackageName.ToString();
-	Entry.SourcePath = FAuditFileUtils::GetSourceFilePath(Entry.PackageName);
-	Entry.AuditPath = FAuditFileUtils::GetAuditOutputPath(Entry.PackageName);
+	Entry.SetAsset(InAsset);
 	Entry.AssetType = InAssetType;
 	return Entry;
+}
+
+void FStaleCheckEntry::SetAsset(const FAssetData& InAsset)
+{
+	Asset = InAsset;
+	PackageName = InAsset.PackageName.ToString();
+	SourcePath = FAuditFileUtils::GetSourceFilePath(PackageName);
+	AuditPath = FAuditFileUtils::GetAuditOutputPath(PackageName);
 }
 
 namespace
@@ -67,6 +74,77 @@ namespace
 		}
 		return Asset.IsTopLevelAsset() ? 1 : 0;
 	}
+
+	EStaleCheckClassification Classify(const FAssetData& Asset,
+		const TSet<FTopLevelAssetPath>& BlueprintClasses, const TSet<FTopLevelAssetPath>& DataAssetClasses,
+		FStaleCheckEntry& OutEntry)
+	{
+		const FString PackageName = Asset.PackageName.ToString();
+		const FTopLevelAssetPath& ClassPath = Asset.AssetClassPath;
+
+		// 1. Native types that are not DataAssets.
+		if (const TOptional<EAuditAssetType> NativeType = GetNativeAssetType(Asset, BlueprintClasses))
+		{
+			if (!FAuditFileUtils::IsAuditablePackage(PackageName))
+			{
+				return EStaleCheckClassification::Filtered;
+			}
+			if (*NativeType == EAuditAssetType::Blueprint && !FAuditFileUtils::IsSupportedBlueprintClass(ClassPath))
+			{
+				UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Skipping unsupported Blueprint class %s (%s)"),
+					*PackageName, *ClassPath.ToString());
+				return EStaleCheckClassification::NotAudited;
+			}
+			OutEntry = FStaleCheckEntry::FromAsset(Asset, *NativeType);
+			return EStaleCheckClassification::Entry;
+		}
+
+		// 2. Extensions. Their types can inherit UDataAsset (StateTree does), so an
+		// asset an extension claims must never reach the generic DataAsset auditor,
+		// even when the extension declines it.
+		bool bClaimedByExtension = false;
+		for (const FAuditExtensionRegistry::FExtension& Ext : FAuditExtensionRegistry::Get().GetExtensions())
+		{
+			if (Ext.MakeStaleCheckEntry)
+			{
+				FStaleCheckEntry Entry;
+				if (Ext.MakeStaleCheckEntry(Asset, Entry))
+				{
+					OutEntry = MoveTemp(Entry);
+					return EStaleCheckClassification::Entry;
+				}
+			}
+			bClaimedByExtension = bClaimedByExtension || (Ext.IsHandledAsset && Ext.IsHandledAsset(Asset));
+		}
+		if (bClaimedByExtension)
+		{
+			return EStaleCheckClassification::Filtered;
+		}
+
+		// 3. Any other DataAsset, Blueprint-defined classes included.
+		if (DataAssetClasses.Contains(ClassPath))
+		{
+			if (!FAuditFileUtils::IsAuditablePackage(PackageName))
+			{
+				return EStaleCheckClassification::Filtered;
+			}
+			OutEntry = FStaleCheckEntry::FromAsset(Asset, EAuditAssetType::DataAsset);
+			return EStaleCheckClassification::Entry;
+		}
+
+		// Not in the sets. A class that does not resolve, or resolves to a type the
+		// sets should have held, means the sets are behind the registry or memory.
+		if (ClassPath.IsNull())
+		{
+			return EStaleCheckClassification::UnknownClass;
+		}
+		const UClass* Class = FindObject<UClass>(ClassPath);
+		if (Class == nullptr || Class->IsChildOf<UDataAsset>() || Class->IsChildOf<UBlueprint>())
+		{
+			return EStaleCheckClassification::UnknownClass;
+		}
+		return EStaleCheckClassification::NotAudited;
+	}
 }
 
 void FStaleCheckClassifier::GetClassSets(IAssetRegistry& AssetRegistry,
@@ -77,59 +155,28 @@ void FStaleCheckClassifier::GetClassSets(IAssetRegistry& AssetRegistry,
 	AssetRegistry.GetDerivedClassNames({ UDataAsset::StaticClass()->GetClassPathName() }, {}, OutDataAssetClasses);
 }
 
-bool FStaleCheckClassifier::TryMakeEntry(const FAssetData& Asset,
+EStaleCheckClassification FStaleCheckClassifier::TryMakeEntry(const FAssetData& Asset,
 	const TSet<FTopLevelAssetPath>& BlueprintClasses, const TSet<FTopLevelAssetPath>& DataAssetClasses,
 	FStaleCheckEntry& OutEntry)
 {
-	const FString PackageName = Asset.PackageName.ToString();
-
-	// 1. Native types that are not DataAssets.
-	if (const TOptional<EAuditAssetType> NativeType = GetNativeAssetType(Asset, BlueprintClasses))
+	FStaleCheckEntry Entry;
+	const EStaleCheckClassification Result = Classify(Asset, BlueprintClasses, DataAssetClasses, Entry);
+	if (Result != EStaleCheckClassification::Entry)
 	{
-		if (!FAuditFileUtils::IsAuditablePackage(PackageName))
-		{
-			return false;
-		}
-		if (*NativeType == EAuditAssetType::Blueprint && !FAuditFileUtils::IsSupportedBlueprintClass(Asset.AssetClassPath))
-		{
-			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Skipping unsupported Blueprint class %s (%s)"),
-				*PackageName, *Asset.AssetClassPath.ToString());
-			return false;
-		}
-		OutEntry = FStaleCheckEntry::FromAsset(Asset, *NativeType);
-		return true;
+		return Result;
 	}
 
-	// 2. Extensions. Their types can inherit UDataAsset (StateTree does), so an
-	// asset an extension claims must never reach the generic DataAsset auditor,
-	// even when the extension declines it.
-	bool bClaimedByExtension = false;
-	for (const FAuditExtensionRegistry::FExtension& Ext : FAuditExtensionRegistry::Get().GetExtensions())
+	// An extension's entry must load the asset it was made for, and dedupe and
+	// the write generation key on PackageName.
+	if (!ensureMsgf(Entry.Asset.IsValid() && Entry.Asset.PackageName == FName(*Entry.PackageName),
+		TEXT("Fathom: stale-check entry for %s has a missing or mismatched asset; use FStaleCheckEntry::FromAsset"),
+		*Asset.GetObjectPathString()))
 	{
-		if (Ext.MakeStaleCheckEntry)
-		{
-			FStaleCheckEntry Entry;
-			if (Ext.MakeStaleCheckEntry(Asset, Entry))
-			{
-				OutEntry = MoveTemp(Entry);
-				return true;
-			}
-		}
-		bClaimedByExtension = bClaimedByExtension || (Ext.IsHandledAsset && Ext.IsHandledAsset(Asset));
-	}
-	if (bClaimedByExtension)
-	{
-		return false;
+		return EStaleCheckClassification::NotAudited;
 	}
 
-	// 3. Any other DataAsset, Blueprint-defined classes included.
-	if (DataAssetClasses.Contains(Asset.AssetClassPath) && FAuditFileUtils::IsAuditablePackage(PackageName))
-	{
-		OutEntry = FStaleCheckEntry::FromAsset(Asset, EAuditAssetType::DataAsset);
-		return true;
-	}
-
-	return false;
+	OutEntry = MoveTemp(Entry);
+	return Result;
 }
 
 int32 FStaleCheckClassifier::DedupeByPackage(TArray<FStaleCheckEntry>& Entries)
@@ -147,6 +194,7 @@ int32 FStaleCheckClassifier::DedupeByPackage(TArray<FStaleCheckEntry>& Entries)
 		{
 			FStaleCheckEntry& Existing = Kept[*KeptIndex];
 			const bool bReplace = GetPrimaryRank(Entry.Asset) > GetPrimaryRank(Existing.Asset);
+			const bool bForce = Existing.bForce || Entry.bForce;
 			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: One audit per package: checking %s, not %s"),
 				*(bReplace ? Entry : Existing).Asset.GetObjectPathString(),
 				*(bReplace ? Existing : Entry).Asset.GetObjectPathString());
@@ -154,6 +202,7 @@ int32 FStaleCheckClassifier::DedupeByPackage(TArray<FStaleCheckEntry>& Entries)
 			{
 				Existing = MoveTemp(Entry);
 			}
+			Existing.bForce = bForce;
 			continue;
 		}
 		IndexByPackage.Add(Package, Kept.Num());
@@ -163,4 +212,46 @@ int32 FStaleCheckClassifier::DedupeByPackage(TArray<FStaleCheckEntry>& Entries)
 	const int32 RemovedCount = Entries.Num() - Kept.Num();
 	Entries = MoveTemp(Kept);
 	return RemovedCount;
+}
+
+UObject* FStaleCheckClassifier::SelectAuditedObject(UPackage* Package, TFunctionRef<bool(UObject*)> TryAudit)
+{
+	if (Package == nullptr)
+	{
+		return nullptr;
+	}
+
+	UObject* const Primary = Package->FindAssetInPackage();
+	if (Primary != nullptr && TryAudit(Primary))
+	{
+		return Primary;
+	}
+
+	// No auditable main asset: the first auditable top-level asset.
+	UObject* Audited = nullptr;
+	ForEachObjectWithPackage(Package, [&TryAudit, &Audited, Primary](UObject* Object)
+	{
+		if (Object != Primary && Object->IsAsset() && TryAudit(Object))
+		{
+			Audited = Object;
+		}
+		return Audited == nullptr;
+	}, /*bIncludeNestedObjects*/ false);
+	if (Audited != nullptr)
+	{
+		return Audited;
+	}
+
+	// A map's level script Blueprint lives inside its level. Only Blueprints,
+	// so instanced objects on placed actors (PCG graph instances, for one)
+	// cannot take its place.
+	ForEachObjectWithPackage(Package, [&TryAudit, &Audited](UObject* Object)
+	{
+		if (Object->IsA<UBlueprint>() && TryAudit(Object))
+		{
+			Audited = Object;
+		}
+		return Audited == nullptr;
+	});
+	return Audited;
 }

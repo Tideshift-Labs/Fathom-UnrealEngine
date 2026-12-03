@@ -160,24 +160,6 @@ void FFathomUELinkPCGModule::StartupModule()
 		return true;
 	};
 
-	// --- ReAuditStaleEntry: re-audit a stale PCG asset ---
-	Ext.ReAuditStaleEntry = [](const FStaleCheckEntry& StaleEntry) -> TOptional<FAuditWriteTask>
-	{
-		if (StaleEntry.AssetType != EAuditAssetType::PCG)
-		{
-			return {};
-		}
-
-		UObject* Loaded = FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.Asset);
-		if (!Loaded)
-		{
-			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load PCG asset %s for re-audit"), *StaleEntry.PackageName);
-			return {};
-		}
-
-		return MakePCGWriteTask(Loaded);
-	};
-
 	// --- IsHandledAsset: asset type check for delete/rename ---
 	Ext.IsHandledAsset = [](const FAssetData& AssetData) -> bool
 	{
