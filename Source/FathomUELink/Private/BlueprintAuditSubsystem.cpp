@@ -437,6 +437,8 @@ bool UBlueprintAuditSubsystem::StartRun(EStaleCheckRunKind Kind)
 	RunCancelFlag = MakeShared<std::atomic<bool>>(false);
 	bRunCancelled = false;
 	ScannedCount = 0;
+	bYieldingToCompilation = false;
+	CompileYieldStartTime = 0.0;
 	StaleCheckPhase = EStaleCheckPhase::WaitingForRegistry;
 	StaleCheckTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
 		FTickerDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::OnStaleCheckTick));

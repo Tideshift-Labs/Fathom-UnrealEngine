@@ -223,7 +223,7 @@ Residuals:
 
 ### PR3b: release Fathom's file locks (bug 11; merged after PR4, lands with PR5)
 
-**Reset set.** Packages that appear in `OnEndLoadPackage` contexts during Fathom's own `LoadObject` calls (including those inside `ReAuditStaleEntry`) or during `OnChangeTick`'s `ReloadPackages` for the notification, relinked ones included, that also:
+**Reset set.** Packages that appear in `OnEndLoadPackage` contexts during Fathom's own loads (the single load site in `ProcessSingleStaleEntry`, extensions included) or during `OnChangeTick`'s `ReloadPackages` for the notification, relinked ones included, that also:
 
 - have a linker now (`FindExistingLinkerForPackage`);
 - are `IsFullyLoaded()`;
@@ -351,7 +351,7 @@ Loading mid-sync after the cap is a documented residual. The stat brackets, the 
      - A read failure is a retry, not a deferral.
      - A failing dependency defers with `BlockingPackage = dep`.
      - A dirty dependency defers with `dependency-dirty`, surfaced and never offered for reload. Step 0 counts it; if Blueprints dirtied on load make it common, it relaxes to the last witness, ignoring the dirty flag.
-5. **Load.** Before the call, `Entry.Asset` is replaced by the disk `FAssetData` (renamed). The subsystem wraps both core loads and `ReAuditStaleEntry` with the stat bracket and end-load capture. A stat change or a failed load is a retry.
+5. **Load.** Before the call, `Entry.Asset` is replaced by the disk `FAssetData` (renamed). The subsystem wraps the single load site in `ProcessSingleStaleEntry` (core and extension entries alike) with the stat bracket and end-load capture. A stat change or a failed load is a retry.
 6. **Re-validate after load, before the gather.** End-load callbacks fire inside the load's flush (`AsyncLoading2.cpp:12039`, `:10225`). If any package in the walked closure became `bRelinked`, gained a new witness, or changed stat during the load, retry.
 7. **Gather and dispatch** with `ExpectedHash` and `Stat`. PR3b then resets.
 

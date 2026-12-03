@@ -159,6 +159,10 @@ EStaleCheckClassification FStaleCheckClassifier::TryMakeEntry(const FAssetData& 
 	const TSet<FTopLevelAssetPath>& BlueprintClasses, const TSet<FTopLevelAssetPath>& DataAssetClasses,
 	FStaleCheckEntry& OutEntry)
 {
+	// FindObject, here and in extensions' IsHandledAsset, is fatal off the game
+	// thread during garbage collection or a save.
+	check(IsInGameThread());
+
 	FStaleCheckEntry Entry;
 	const EStaleCheckClassification Result = Classify(Asset, BlueprintClasses, DataAssetClasses, Entry);
 	if (Result != EStaleCheckClassification::Entry)
@@ -168,7 +172,8 @@ EStaleCheckClassification FStaleCheckClassifier::TryMakeEntry(const FAssetData& 
 
 	// An extension's entry must load the asset it was made for, and dedupe and
 	// the write generation key on PackageName.
-	if (!ensureMsgf(Entry.Asset.IsValid() && Entry.Asset.PackageName == FName(*Entry.PackageName),
+	if (!ensureMsgf(Entry.Asset.IsValid() && Entry.Asset.GetSoftObjectPath() == Asset.GetSoftObjectPath()
+		&& Entry.Asset.PackageName == FName(*Entry.PackageName),
 		TEXT("Fathom: stale-check entry for %s has a missing or mismatched asset; use FStaleCheckEntry::FromAsset"),
 		*Asset.GetObjectPathString()))
 	{

@@ -404,9 +404,9 @@ bool FFathomAuditedObjectSelectionTest::RunTest(const FString& Parameters)
 		Created.Add(Package);
 		return Package;
 	};
-	const auto MakeObject = [&Created](UClass* Class, UObject* Outer, const FString& Name)
+	const auto MakeObject = [&Created](UClass* Class, UObject* Outer, const FString& Name, EObjectFlags Flags = RF_Public | RF_Standalone)
 	{
-		UObject* Object = NewObject<UObject>(Outer, Class, FName(*Name), RF_Public | RF_Standalone);
+		UObject* Object = NewObject<UObject>(Outer, Class, FName(*Name), Flags);
 		Created.Add(Object);
 		return Object;
 	};
@@ -426,16 +426,21 @@ bool FFathomAuditedObjectSelectionTest::RunTest(const FString& Parameters)
 			FStaleCheckClassifier::SelectAuditedObject(Package, [](UObject*) { return false; }));
 	}
 
-	// A nested Blueprint (a map's level script) when no top-level asset is auditable.
+	// Top-level assets before a nested Blueprint (a map's level script), and no
+	// nested object other than a Blueprint.
 	{
 		UPackage* Package = MakePackage();
 		UObject* Main = MakeObject(UCurveFloat::StaticClass(), Package, FPackageName::GetShortName(Package));
-		UObject* LevelScript = MakeObject(UBlueprint::StaticClass(), Main, TEXT("LevelScript"));
+		UObject* Second = MakeObject(UCurveFloat::StaticClass(), Package, TEXT("Second"));
+		UObject* LevelScript = MakeObject(UBlueprint::StaticClass(), Main, TEXT("LevelScript"), RF_Transient);
+		UObject* NestedCurve = MakeObject(UCurveFloat::StaticClass(), Main, TEXT("NestedCurve"));
 
 		TestTrue(TEXT("Nested Blueprint as a last resort"),
 			FStaleCheckClassifier::SelectAuditedObject(Package, [](UObject* O) { return O->IsA<UBlueprint>(); }) == LevelScript);
-		TestTrue(TEXT("Top-level asset before a nested Blueprint"),
-			FStaleCheckClassifier::SelectAuditedObject(Package, [](UObject*) { return true; }) == Main);
+		TestTrue(TEXT("Another top-level asset before a nested Blueprint"),
+			FStaleCheckClassifier::SelectAuditedObject(Package, [Main](UObject* O) { return O != Main; }) == Second);
+		TestNull(TEXT("Nested non-Blueprints are never taken"),
+			FStaleCheckClassifier::SelectAuditedObject(Package, [NestedCurve](UObject* O) { return O == NestedCurve; }));
 	}
 
 	TestNull(TEXT("No package"), FStaleCheckClassifier::SelectAuditedObject(nullptr, [](UObject*) { return true; }));

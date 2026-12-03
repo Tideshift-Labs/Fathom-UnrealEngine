@@ -62,7 +62,8 @@ struct FStaleCheckClassifier
 	 *    asset any extension's IsHandledAsset claims stops here either way;
 	 * 3. any other DataAsset class.
 	 * Steps 1 and 3 accept only auditable packages; extensions apply their own
-	 * filter. OutEntry is written only for Entry.
+	 * filter. OutEntry is written only for Entry. Game thread only: it resolves
+	 * classes with FindObject.
 	 */
 	static EStaleCheckClassification TryMakeEntry(const FAssetData& Asset,
 		const TSet<FTopLevelAssetPath>& BlueprintClasses, const TSet<FTopLevelAssetPath>& DataAssetClasses,
