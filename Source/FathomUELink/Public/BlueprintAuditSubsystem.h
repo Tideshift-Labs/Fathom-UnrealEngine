@@ -16,6 +16,7 @@
 class IAssetRegistry;
 class IConsoleObject;
 struct FAuditWriteState;
+struct FDiskPackageInfo;
 
 /** State machine phases for the startup stale check. */
 enum class EStaleCheckPhase : uint8
@@ -71,6 +72,14 @@ struct FStaleCheckEntry
 
 	/** Set by Phase 2: the source hash this entry was found stale against. */
 	FString CurrentHash;
+
+	/**
+	 * Set by Phase 2 when its read of the file succeeded and the file held
+	 * still: the stat CurrentHash belongs to, plus, for a forced entry, the
+	 * package as read from disk (a forced entry whose package data could not
+	 * be read gets none). Shared and immutable once set.
+	 */
+	TSharedPtr<const FDiskPackageInfo> Disk;
 
 	/** Re-audit even when the stored hash matches. No run sets it yet. */
 	bool bForce = false;

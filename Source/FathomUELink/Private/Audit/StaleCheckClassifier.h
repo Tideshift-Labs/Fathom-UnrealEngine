@@ -37,6 +37,28 @@ enum class EStaleCheckClassification : uint8
 	Filtered
 };
 
+/** What to do with a package's audit, judged from the package's data on disk. */
+enum class EDiskPackageVerdict : uint8
+{
+	/** Load the entry's asset and audit it. */
+	Load,
+
+	/**
+	 * Not yet decidable: the read found no assets (it failed), or the only
+	 * candidates have a class the registry does not know yet.
+	 */
+	Retry,
+
+	/** The source is gone or is now a redirector: its audit should go. */
+	Delete,
+
+	/**
+	 * No asset in the package gets a stale-check entry, so no audit is
+	 * expected. Not a reason to delete one: see EStaleCheckClassification::NotAudited.
+	 */
+	NotAudited
+};
+
 /**
  * Decides from registry data alone whether an asset gets a stale-check entry,
  * and of which type. Every run kind classifies through here, so they agree on
@@ -76,6 +98,22 @@ struct FStaleCheckClassifier
 	 * dropped entry's bForce carries over. Returns the number of entries removed.
 	 */
 	static int32 DedupeByPackage(TArray<FStaleCheckEntry>& Entries);
+
+	/**
+	 * Judge one package from its assets as read from disk (all in the same
+	 * package), in order:
+	 * - source absent, or its primary asset a redirector: Delete;
+	 * - no assets: Retry (the read failed);
+	 * - any asset that TryMakeEntry accepts: Load, with the entry DedupeByPackage
+	 *   would keep in OutEntry;
+	 * - any UnknownClass: Retry;
+	 * - otherwise NotAudited, which the caller decides about.
+	 * The primary asset is the one DedupeByPackage ranks first. Game thread
+	 * only, like TryMakeEntry. OutEntry is written only for Load.
+	 */
+	static EDiskPackageVerdict ClassifyDiskPackage(TConstArrayView<FAssetData> DiskAssets, bool bSourceExists,
+		const TSet<FTopLevelAssetPath>& BlueprintClasses, const TSet<FTopLevelAssetPath>& DataAssetClasses,
+		FStaleCheckEntry& OutEntry);
 
 	/**
 	 * The object a package's audit is written for, shared by on-save and the

@@ -62,6 +62,13 @@ struct FATHOMUELINK_API FAuditFileUtils
 	static FString ComputeFileHash(const FString& FilePath);
 
 	/**
+	 * MD5 of everything in Reader, which must be at its start, in the same
+	 * format as ComputeFileHash. Lets one open both hash a file and read more
+	 * of it. Returns empty string on a read error.
+	 */
+	static FString ComputeArchiveHash(FArchive& Reader);
+
+	/**
 	 * Open a file for reading without blocking other processes from replacing or
 	 * deleting it. A plain read handle on Windows shares read access only, so a
 	 * source control sync that lands while Fathom is hashing fails to unlink the

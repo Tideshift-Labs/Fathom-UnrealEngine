@@ -328,6 +328,27 @@ The result is stored in `FDiskPackageInfo{TArray<FAssetData> Assets; TArray<FNam
 - an unknown class (a Blueprint class not yet in the registry, or a class path that moved): retry;
 - otherwise load by the disk object path.
 
+**As implemented (PR5 stage A).** Reading package data from disk only; no witnesses, gate, triggers or retries yet.
+
+- **API** (`Private/Audit/AuditPackageRead.h`): `AuditPackageRead::ReadPackage(Path, FAuditPackageReadOptions{AssetRegistry, PackageName, TOptional<FString> ExpectedHash, bForce})` returns `FAuditPackageReadResult{Status, Hash, FDiskPackageInfo Disk}`.
+  - `Status`: `Ok`, `Missing`, `ReadFailed`, `Changed`, `InvalidSummary`, `NoAssets`, `InvalidPath`. `NeedsRetry()` is true for `ReadFailed`, `Changed`, `InvalidSummary` and `NoAssets`.
+  - The package data read runs only with a registry, and only on `bForce` or a hash that differs from a set `ExpectedHash`. An unset `ExpectedHash` means no comparison, so a missing audit must be passed as an empty string, not left unset.
+  - `FDiskPackageInfo` adds `bHasPackageData` (the summary read ran) to the planned fields. `Stat` is the stat before the read.
+  - `ReadSummary(FArchive&)` and `ReadSummaryFromFile` are exposed for stage B's dependency summaries. `RelocateAssets` is exposed for tests.
+- **One pass.** `FAuditFileUtils::ComputeArchiveHash(FArchive&)` hashes an open reader; `ComputeFileHash` wraps it. The read hashes, reads the summary, `Seek(0)`s and reads the registry data on one `OpenSharedReader` handle, closes it, then stats again. `OpenSharedReader` now opens with `FILEREAD_Silent`: a short or truncated file sets `IsError` and the caller logs, instead of an engine `Error` per read.
+- **Summary validity.** Beyond the planned checks: the read must not set `IsError`, the file must be at least 32 bytes (below that the engine warns before reading), the summary must be versioned (`IsFileVersionValid`), not too old, and the licensee version not newer. The engine resets the versions to zero when they are too new (`PackageFileSummary.cpp:165-174`), so `IsFileVersionTooNew` alone is always false afterwards; the too-old test is what catches it. Every binary save ends with the tag: after the exports when there is no trailer (`SavePackage2.cpp:3787`), and as the footer's last field otherwise.
+- **`SavedHash` per version.** `FPackageFileSummary::GetSavedHash` exists on 5.5-5.8, and `EAuditSavedHashKind` says what it holds:
+  - 5.5: always `LegacyGuid`, the summary GUID widened to an `FIoHash` (5.5 `PackageFileSummary.cpp:454-462`). `UPackage::GetSavedHash` widens the package GUID the same way (5.5 `Package.cpp:384-396`), so equality with a resident package is meaningful for clause (b); it does not prove content.
+  - 5.6+: `ContentHash` when `FileVersionUE >= PACKAGE_SAVED_HASH`; otherwise `LegacyGuid`, read from the legacy GUID field into the hash (5.7 `PackageFileSummary.cpp:337-352`). The `PACKAGE_SAVED_HASH` test is under `#if !UE_VERSION_OLDER_THAN(5, 6, 0)`.
+  - `HasContentHash()` is the clause (a) precondition.
+- **Thread safety (5.7 source).** `UAssetRegistryImpl::LoadPackageRegistryData(FArchive&, ...)` is const, takes no `InterfaceLock`, builds a local `FPackageReader` over the caller's archive (`AssetRegistry.cpp:6599-6606`) and runs `FAssetDataGatherer::ReadAssetFile`, the static function the gatherer runs from its worker threads (`AssetDataGatherer.cpp:4698`, `:5941`). It touches no UObjects. It identifies the package by the summary's saved name (`PackageReader.cpp:273-276`). The body is the same on 5.5, 5.6 and 5.8. The registry pointer is taken on the game thread at `BuildingList`; the registry module outlives editor subsystems. `TryConvertFilenameToLongPackageName` and `TryConvertLongPackageNameToFilename` take the mount-point read lock.
+- **Rename.** Each asset is renamed only when its package name differs from the path's (case-insensitive, as `FName` compares): `PackageName`, `PackagePath`, and the outer path of a non-top-level asset; name, class, tags and flags are kept. For a renamed package, dependencies that are not script packages and resolve to no `.uasset` or `.umap` on disk are dropped. Logged at Verbose.
+- **Disk verdict.** `FStaleCheckClassifier::ClassifyDiskPackage(DiskAssets, bSourceExists, ...)` returns `EDiskPackageVerdict`: `Delete` (source absent, or the package's primary asset is a redirector), `Retry` (no assets, or only unknown classes), `Load` (the entry `DedupeByPackage` keeps), or `NotAudited` (no audit expected; never a delete, the caller decides). An entry beats an unknown class, since any asset loads the package and the re-audit selects the audited object after the load. The primary asset uses `DedupeByPackage`'s ranking. Game thread, like `TryMakeEntry`.
+- **Phase 2 wiring.** `ComputeStaleEntries` now calls `ReadPackage` with the registry, the entry's package name and its `bForce`, and no `ExpectedHash`, so unforced entries are hashed and statted only: the summary and registry read is left to forced entries and stage C. A stale entry gets `FStaleCheckEntry::Disk` (`TSharedPtr<const FDiskPackageInfo>`, forward-declared in the public header) only when the read was `Ok`; a file that changed during the read is still re-audited as before, guarded by `ExpectedHash`, with no disk data. Forced entries are now always stale; no run sets `bForce` yet. Startup behaviour is otherwise unchanged apart from two stats per file.
+- **Test seam.** `FAuditPackageReadOptions::TestHookBeforeFinalStat`, under `WITH_DEV_AUTOMATION_TESTS`, runs before the second stat so the `Changed` path is testable.
+- **Tests.** `Fathom.Audit.PackageSummary` (a package saved by `UPackage::SavePackage` under `/Temp/`, then truncated, cut in the header, given a bad tag, zeroed between tags, randomized, or too small), `Fathom.Audit.PackageRead` (forced and hash-only reads, a renamed copy, a stat change, truncated and missing files), `Fathom.Audit.DiskVerdict`.
+- **Left for stage B.** Registry hard dependencies for renamed packages, and `ReadSummaryFromFile` for dependency summaries on the game thread.
+
 #### Gate (every run kind)
 
 The gate runs after the idle and compile gates and pacing. Loads start only once **no registry event of any kind** (before handler filtering) has arrived for 3 s, or once the run has waited 300 s for that gap (anti-starvation).
@@ -504,6 +525,8 @@ foreach ($e in 'D:\Epic\Engines\UE_5.5','D:\Epic\Engines\UE_5.6','C:\Epic\Engine
 | `Fathom.Audit.SharedRead` (`#if PLATFORM_WINDOWS`) | 3 | A file held by `OpenSharedReader` can be deleted and renamed over. |
 | `Fathom.Audit.Classifier` | 4 | Native and derived classes, the extension stop, the DataAsset fallback, the `/Game/` filter. |
 | `Fathom.Audit.PackageSummary` | 5 | Valid, truncated-tail, and garbage files. |
+| `Fathom.Audit.PackageRead` | 5 | Registry data from a saved file; a renamed copy is relocated; a stat change is `Changed`. |
+| `Fathom.Audit.DiskVerdict` | 5 | Delete only for an absent source or a redirector; unknown classes retry; dedupe's pick loads. |
 
 ### Manual
 

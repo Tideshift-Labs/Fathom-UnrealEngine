@@ -219,6 +219,65 @@ int32 FStaleCheckClassifier::DedupeByPackage(TArray<FStaleCheckEntry>& Entries)
 	return RemovedCount;
 }
 
+EDiskPackageVerdict FStaleCheckClassifier::ClassifyDiskPackage(TConstArrayView<FAssetData> DiskAssets, bool bSourceExists,
+	const TSet<FTopLevelAssetPath>& BlueprintClasses, const TSet<FTopLevelAssetPath>& DataAssetClasses,
+	FStaleCheckEntry& OutEntry)
+{
+	if (!bSourceExists)
+	{
+		return EDiskPackageVerdict::Delete;
+	}
+	if (DiskAssets.IsEmpty())
+	{
+		return EDiskPackageVerdict::Retry;
+	}
+
+	// The package's primary asset, ranked as DedupeByPackage ranks entries.
+	const FAssetData* Primary = &DiskAssets[0];
+	for (const FAssetData& Asset : DiskAssets)
+	{
+		if (GetPrimaryRank(Asset) > GetPrimaryRank(*Primary))
+		{
+			Primary = &Asset;
+		}
+	}
+	if (Primary->IsRedirector())
+	{
+		return EDiskPackageVerdict::Delete;
+	}
+
+	// An entry wins over an unknown class: any asset loads the package, and the
+	// re-audit selects the audited object from the loaded package anyway.
+	TArray<FStaleCheckEntry> Entries;
+	bool bAnyUnknown = false;
+	for (const FAssetData& Asset : DiskAssets)
+	{
+		FStaleCheckEntry Entry;
+		switch (TryMakeEntry(Asset, BlueprintClasses, DataAssetClasses, Entry))
+		{
+		case EStaleCheckClassification::Entry:
+			Entries.Add(MoveTemp(Entry));
+			break;
+		case EStaleCheckClassification::UnknownClass:
+			bAnyUnknown = true;
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (!Entries.IsEmpty())
+	{
+		DedupeByPackage(Entries);
+		// Assets of one file share a package, unless an extension filled the entry wrong.
+		ensureMsgf(Entries.Num() == 1, TEXT("Fathom: disk assets of %s span %d packages"),
+			*DiskAssets[0].PackageName.ToString(), Entries.Num());
+		OutEntry = MoveTemp(Entries[0]);
+		return EDiskPackageVerdict::Load;
+	}
+	return bAnyUnknown ? EDiskPackageVerdict::Retry : EDiskPackageVerdict::NotAudited;
+}
+
 UObject* FStaleCheckClassifier::SelectAuditedObject(UPackage* Package, TFunctionRef<bool(UObject*)> TryAudit)
 {
 	if (Package == nullptr)

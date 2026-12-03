@@ -14,6 +14,7 @@
 #include "Misc/PackageName.h"
 #include "Audit/AuditFileUtils.h"
 #include "Audit/AuditLoadGuard.h"
+#include "Audit/AuditPackageRead.h"
 #include "Audit/AuditWrite.h"
 #include "Audit/MaterialAuditor.h"
 #include "Audit/StaleCheckClassifier.h"
@@ -142,10 +143,12 @@ namespace
 
 	/**
 	 * Phase 2, on a worker: the entries whose source hash differs from the
-	 * hash stored in their audit. Takes everything by value so it shares nothing
-	 * with the subsystem. Stops at the next file once bCancel is set.
+	 * hash stored in their audit, or that are forced. Takes everything by value
+	 * so it shares nothing with the subsystem, except the asset registry, which
+	 * outlives the editor subsystems. Stops at the next file once bCancel is set.
 	 */
-	FStaleHashResult ComputeStaleEntries(TArray<FStaleCheckEntry> Entries, TSharedRef<std::atomic<bool>> bCancel)
+	FStaleHashResult ComputeStaleEntries(TArray<FStaleCheckEntry> Entries, TSharedRef<std::atomic<bool>> bCancel,
+		const IAssetRegistry* AssetRegistry)
 	{
 		FStaleHashResult Result;
 		TArray<FStaleCheckEntry>& StaleResults = Result.StaleEntries;
@@ -164,16 +167,29 @@ namespace
 				continue;
 			}
 
-			const FString CurrentHash = FBlueprintAuditor::ComputeFileHash(Entry.SourcePath);
-			if (CurrentHash.IsEmpty())
+			// Stat and hash only. A forced entry also gets the package data, which
+			// decides how to load it; a hash mismatch alone does not need it here.
+			FAuditPackageReadOptions ReadOptions;
+			ReadOptions.AssetRegistry = AssetRegistry;
+			ReadOptions.PackageName = Entry.Asset.PackageName;
+			ReadOptions.bForce = Entry.bForce;
+			FAuditPackageReadResult Read = AuditPackageRead::ReadPackage(Entry.SourcePath, ReadOptions);
+			if (Read.Hash.IsEmpty())
 			{
+				UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to compute hash for %s"), *Entry.SourcePath);
 				continue;
 			}
 
 			const FString StoredHash = FAuditFileUtils::ReadStoredAuditHashFromFile(Entry.AuditPath);
-			if (CurrentHash != StoredHash)
+			if (Read.Hash != StoredHash || Entry.bForce)
 			{
-				Entry.CurrentHash = CurrentHash;
+				Entry.CurrentHash = Read.Hash;
+				// A file that changed while it was read still gets its re-audit, as
+				// before: ExpectedHash guards the write. It just carries no disk data.
+				if (Read.Status == EAuditPackageReadStatus::Ok)
+				{
+					Entry.Disk = MakeShared<const FDiskPackageInfo>(MoveTemp(Read.Disk));
+				}
 				StaleResults.Add(MoveTemp(Entry));
 			}
 		}
@@ -481,9 +497,9 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 
 		// Dispatch Phase 2 to a background thread: hash comparison
 		Phase2Future = Async(EAsyncExecution::ThreadPool,
-			[Entries = MoveTemp(StaleCheckEntries), bCancel = RunCancelFlag.ToSharedRef()]() mutable
+			[Entries = MoveTemp(StaleCheckEntries), bCancel = RunCancelFlag.ToSharedRef(), Registry = &AssetRegistry]() mutable
 			{
-				return ComputeStaleEntries(MoveTemp(Entries), MoveTemp(bCancel));
+				return ComputeStaleEntries(MoveTemp(Entries), MoveTemp(bCancel), Registry);
 			});
 		StaleCheckEntries.Reset();
 

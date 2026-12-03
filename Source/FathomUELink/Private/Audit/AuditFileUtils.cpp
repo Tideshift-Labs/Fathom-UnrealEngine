@@ -299,18 +299,26 @@ TUniquePtr<FArchive> FAuditFileUtils::OpenSharedReader(const FString& Path)
 		return nullptr;
 	}
 
+	// Silent: a file read mid-write or truncated is expected here, and callers
+	// check IsError and log in their own terms instead of an engine Error.
 	const int64 Size = Handle->Size();
-	return MakeUnique<FArchiveFileReaderGeneric>(Handle.Release(), *Path, Size);
+	return MakeUnique<FArchiveFileReaderGeneric>(Handle.Release(), *Path, Size, PLATFORM_FILE_READER_BUFFER_SIZE, FILEREAD_Silent);
+}
+
+FString FAuditFileUtils::ComputeArchiveHash(FArchive& Reader)
+{
+	const FMD5Hash Hash = FMD5Hash::HashFileFromArchive(&Reader);
+	return Hash.IsValid() && !Reader.IsError() ? LexToString(Hash) : FString();
 }
 
 FString FAuditFileUtils::ComputeFileHash(const FString& FilePath)
 {
 	if (TUniquePtr<FArchive> Reader = OpenSharedReader(FilePath))
 	{
-		const FMD5Hash Hash = FMD5Hash::HashFileFromArchive(Reader.Get());
-		if (Hash.IsValid() && !Reader->IsError())
+		FString Hash = ComputeArchiveHash(*Reader);
+		if (!Hash.IsEmpty())
 		{
-			return LexToString(Hash);
+			return Hash;
 		}
 	}
 	UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to compute hash for %s"), *FilePath);
