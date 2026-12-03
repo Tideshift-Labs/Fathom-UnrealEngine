@@ -39,6 +39,7 @@
 #include "AssetCompilingManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Misc/EngineVersionComparison.h"
 
 namespace
 {
@@ -444,12 +445,19 @@ void UBlueprintAuditSubsystem::OnRegistryAssetsChanged(TConstArrayView<FAssetDat
 		return;
 	}
 
+	IAssetRegistry& AssetRegistry = IAssetRegistry::GetChecked();
 	TSet<FName> Seen;
 	TSet<FName> Queued;
 	for (const FAssetData& Asset : Assets)
 	{
 		const FName Package = Asset.PackageName;
 		Seen.Add(Package);
+
+		// The load guard on a changed Blueprint, from any root: a broken one
+		// taints the audited assets that hard-reference it. The event's data is
+		// the gatherer's fresh read of the file, so no package read (which leaks
+		// in the engine) is needed. Taints are never removed in-session.
+		FAuditLoadGuard::AddBrokenBlueprintSeed(AssetRegistry, Asset);
 		if (Queued.Contains(Package))
 		{
 			continue;
@@ -473,14 +481,12 @@ void UBlueprintAuditSubsystem::OnRegistryAssetsChanged(TConstArrayView<FAssetDat
 bool UBlueprintAuditSubsystem::IsRelevantChange(const FAssetData& Asset) const
 {
 	const FString PackageName = Asset.PackageName.ToString();
-	const bool bBlueprint = Asset.FindTag(FBlueprintTags::GeneratedClassPath) || RunBlueprintClasses.Contains(Asset.AssetClassPath);
 	if (!FAuditFileUtils::IsAuditablePackage(PackageName))
 	{
-		// Read for the load guard only: a broken Blueprint anywhere taints
-		// the audited assets that hard-reference it.
-		return bBlueprint;
+		// The handler already checked it for the load guard.
+		return false;
 	}
-	if (bBlueprint)
+	if (Asset.FindTag(FBlueprintTags::GeneratedClassPath) || RunBlueprintClasses.Contains(Asset.AssetClassPath))
 	{
 		return true;
 	}
@@ -543,6 +549,9 @@ void UBlueprintAuditSubsystem::HandleRemovedPackage(FName Package)
 	switch (ChangeQueue->OnPackageRemoved(Package, bAuditExists, Now))
 	{
 	case ERemovedAuditAction::DeleteNow:
+		// Watching off. Unlike before PR5, the delete also supersedes a write
+		// in flight for the package (DeleteAuditForPackage issues a new
+		// generation), so that write cannot bring the audit back.
 		DeleteAuditForPackage(Package, TEXT("removed"));
 		break;
 	case ERemovedAuditAction::Queue:
@@ -606,8 +615,39 @@ bool UBlueprintAuditSubsystem::OnChangeTick(float DeltaTime)
 	if (ChangeQueue->IsBatchDue(Now))
 	{
 		StartRun(EStaleCheckRunKind::Incremental);
+		return true;
 	}
+
+	TryRunOwedSweep();
 	return true;
+}
+
+void UBlueprintAuditSubsystem::TryRunOwedSweep()
+{
+	if (!bSweepOwed)
+	{
+		return;
+	}
+	if (ChangeQueue.IsValid() && !ChangeQueue->CanSweepNow(FPlatformTime::Seconds(), IsRegistryGathering()))
+	{
+		return;
+	}
+	bSweepOwed = false;
+	SweepOrphanedAuditFiles();
+}
+
+bool UBlueprintAuditSubsystem::IsRegistryGathering()
+{
+	const IAssetRegistry* AssetRegistry = IAssetRegistry::Get();
+	if (AssetRegistry == nullptr)
+	{
+		return true;
+	}
+#if !UE_VERSION_OLDER_THAN(5, 6, 0)
+	return AssetRegistry->IsGathering();
+#else
+	return AssetRegistry->IsLoadingAssets();
+#endif
 }
 
 bool UBlueprintAuditSubsystem::TryProcessReloadRequest()
@@ -633,7 +673,7 @@ void UBlueprintAuditSubsystem::RequestReaudit()
 
 void UBlueprintAuditSubsystem::DeleteAuditIfSourceAbsent(FName Package)
 {
-	if (!StaleCheckWorker::SourceExists(Package.ToString()))
+	if (FExternalChangeQueue::ShouldDeleteAudit(StaleCheckWorker::SourceExists(Package.ToString())))
 	{
 		DeleteAuditForPackage(Package, TEXT("source absent"));
 	}
@@ -702,7 +742,7 @@ bool UBlueprintAuditSubsystem::StartRun(EStaleCheckRunKind Kind)
 	StaleDeferredCount = 0;
 	StaleRetryCount = 0;
 	StaleDeletedCount = 0;
-	IncrementalBatchSize = 0;
+	IncrementalSweepWorthyCount = 0;
 	RunDeferredPackages.Reset();
 	RunRetriedPackages.Reset();
 	BenignRelinksAtRunStart = ExternalChange.IsValid() ? ExternalChange->GetNumBenignRelinks() : 0;
@@ -764,7 +804,7 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		if (RunKind == EStaleCheckRunKind::Incremental)
 		{
 			BuildIncrementalList(AssetRegistry, Job);
-			ScannedCount = Job.Entries.Num() + Job.GuardOnly.Num();
+			ScannedCount = Job.Entries.Num();
 			UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Checking %d package(s) changed on disk"), ScannedCount);
 		}
 		else
@@ -964,11 +1004,14 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		LogPackageList(TEXT("Deferred"), RunDeferredPackages);
 		LogPackageList(TEXT("Left to retry"), RunRetriedPackages);
 
-		// A cancelled run's list was partial, so nothing is swept. A small
-		// incremental batch is not worth a walk of every audit.
-		if (!bRunCancelled && (bFullRun || IncrementalBatchSize >= IncrementalSweepThreshold))
+		// A cancelled run's list was partial, so it owes no sweep. A small
+		// incremental batch is not worth a walk of every audit. The sweep
+		// itself waits for a quiet registry: see TryRunOwedSweep.
+		if (!bRunCancelled && (bFullRun || IncrementalSweepWorthyCount >= IncrementalSweepThreshold))
 		{
-			SweepOrphanedAuditFiles();
+			bSweepOwed = true;
+			TryRunOwedSweep();
+			UE_CLOG(bSweepOwed, LogFathomUELink, Verbose, TEXT("Fathom: Orphan sweep postponed until the asset registry is quiet"));
 		}
 		if (!bRunCancelled && bFullRun)
 		{
@@ -1262,14 +1305,17 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 		FStaleCheckEntry DiskEntry;
 		const EDiskPackageVerdict Verdict = FStaleCheckClassifier::ClassifyDiskPackage(Entry.Disk->Assets,
 			/*bSourceExists*/ true, RunBlueprintClasses, RunDataAssetClasses, DiskEntry);
+		// The delete rule: only a redirector (or an absent source) deletes.
+		if (FExternalChangeQueue::ShouldDeleteAudit(/*bSourceExists*/ true, Verdict))
+		{
+			DeleteAuditForPackage(PackageFName, TEXT("now a redirector"));
+			return;
+		}
 		switch (Verdict)
 		{
 		case EDiskPackageVerdict::Load:
-			break;
 		case EDiskPackageVerdict::Delete:
-			// The delete rule: only a redirector (or an absent source) deletes.
-			DeleteAuditForPackage(PackageFName, TEXT("now a redirector"));
-			return;
+			break;
 		case EDiskPackageVerdict::NotAudited:
 			// Never a delete: on-save audits a wider set than the stale check
 			// classifies. Nothing to load either.
@@ -1411,6 +1457,11 @@ void UBlueprintAuditSubsystem::RequeueRetry(FName Package, const FString& Reason
 		return;
 	}
 	const FRetryOutcome Outcome = ChangeQueue->NoteRetry(Package, FPlatformTime::Seconds());
+	if (Outcome.bAlreadyParked)
+	{
+		UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: parked(%s)"), *Package.ToString(), *Reason);
+		return;
+	}
 	if (Outcome.bParked)
 	{
 		UE_LOG(LogFathomUELink, Log,
@@ -1431,24 +1482,27 @@ void UBlueprintAuditSubsystem::BuildIncrementalList(IAssetRegistry& AssetRegistr
 	FStaleCheckClassifier::GetClassSets(AssetRegistry, RunBlueprintClasses, RunDataAssetClasses);
 
 	const FExternalChangeBatch Batch = ChangeQueue->TakeBatch();
-	IncrementalBatchSize = Batch.Num();
 	FIncrementalPlan Plan = StaleCheckWorker::PlanIncrementalBatch(Batch,
 		[](const FString& PackageName) { return FAuditFileUtils::IsAuditablePackage(PackageName); });
+	IncrementalSweepWorthyCount = Batch.Removed.Num() + Plan.SourceAbsent.Num() + Plan.NumWithoutAudit;
 
 	for (const FName Package : Plan.SourceAbsent)
 	{
-		DeleteAuditForPackage(Package, TEXT("source absent"));
+		if (FExternalChangeQueue::ShouldDeleteAudit(/*bSourceExists*/ false))
+		{
+			DeleteAuditForPackage(Package, TEXT("source absent"));
+		}
 	}
 	for (const FName Package : Plan.MapOnly)
 	{
 		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Not re-auditing %s: maps are audited on save only"), *Package.ToString());
 	}
 	OutJob.Entries = MoveTemp(Plan.Entries);
-	OutJob.GuardOnly = MoveTemp(Plan.GuardOnly);
 }
 
 void UBlueprintAuditSubsystem::HandleHashSideResults(IAssetRegistry& AssetRegistry, const FStaleHashResult& Result)
 {
+	IncrementalSweepWorthyCount += Result.MissingPackages.Num();
 	for (const FName Package : Result.MissingPackages)
 	{
 		DeleteAuditIfSourceAbsent(Package);
@@ -1461,10 +1515,6 @@ void UBlueprintAuditSubsystem::HandleHashSideResults(IAssetRegistry& AssetRegist
 	// The load guard on what changed files hold now. Initialize saw only the
 	// registry's tags at the time; a synced Blueprint with no generated class
 	// would assert on load. Taints are never removed in-session.
-	for (const FAssetData& Asset : Result.GuardAssets)
-	{
-		FAuditLoadGuard::AddBrokenBlueprintSeed(AssetRegistry, Asset);
-	}
 	for (const FStaleCheckEntry& Entry : StaleEntries)
 	{
 		if (Entry.Disk.IsValid())
@@ -1829,20 +1879,23 @@ void UBlueprintAuditSubsystem::SweepOrphanedAuditFilesInDir(const FString& BaseD
 		}
 
 		// Audit policy may have changed since this file was written (e.g. external
-		// actors/objects are no longer auditable). Drop anything that no longer
-		// belongs, regardless of whether the underlying asset still exists.
-		if (!FAuditFileUtils::IsAuditablePackage(PackageName))
+		// actors/objects are no longer auditable): that drops it whether or not
+		// the asset exists. Otherwise no registry assets, or no source file: the
+		// registry can miss a removal (the old side of a folder move), so the
+		// file decides too. A package with a change pending is the next batch's.
+		const FName PackageFName(*PackageName);
+		const bool bAuditable = FAuditFileUtils::IsAuditablePackage(PackageName);
+		const bool bPending = ChangeQueue.IsValid()
+			&& (ChangeQueue->IsChangePending(PackageFName) || ChangeQueue->IsRemovalPending(PackageFName));
+		bool bRegistryHasAssets = false;
+		if (bAuditable && !bPending)
 		{
-			FBlueprintAuditor::DeleteAuditFile(AuditFile);
-			++SweptCount;
-			continue;
+			TArray<FAssetData> Assets;
+			AssetRegistry.GetAssetsByPackageName(PackageFName, Assets, true);
+			bRegistryHasAssets = !Assets.IsEmpty();
 		}
-
-		// No registry assets, or no source file: the registry can miss a
-		// removal (the old side of a folder move), so the file decides too.
-		TArray<FAssetData> Assets;
-		AssetRegistry.GetAssetsByPackageName(FName(*PackageName), Assets, true);
-		if (Assets.IsEmpty() || !StaleCheckWorker::SourceExists(PackageName))
+		if (FExternalChangeQueue::ShouldSweepAudit(bAuditable, bPending, bRegistryHasAssets,
+			[&PackageName]() { return StaleCheckWorker::SourceExists(PackageName); }))
 		{
 			FBlueprintAuditor::DeleteAuditFile(AuditFile);
 			++SweptCount;

@@ -104,11 +104,10 @@ namespace
 		return FPaths::ConvertRelativePathToFull(Path);
 	}
 
-	FStaleHashResult Hash(TArray<FStaleCheckEntry> Entries, TArray<FStaleCheckEntry> GuardOnly = {})
+	FStaleHashResult Hash(TArray<FStaleCheckEntry> Entries)
 	{
 		FStaleHashJob Job;
 		Job.Entries = MoveTemp(Entries);
-		Job.GuardOnly = MoveTemp(GuardOnly);
 		return StaleCheckWorker::ComputeStaleEntries(MoveTemp(Job), MakeShared<std::atomic<bool>>(false), &IAssetRegistry::GetChecked());
 	}
 }
@@ -213,6 +212,9 @@ bool FFathomAuditChangeQueueTest::RunTest(const FString& Parameters)
 			Queue.NoteRetry(PkgA, 70.0);
 		}
 		TestTrue(TEXT("Parked again"), Queue.IsParked(PkgA));
+		const FRetryOutcome Again = Queue.NoteRetry(PkgA, 70.5);
+		TestTrue(TEXT("A retry of a parked package reports it, once"), Again.bAlreadyParked && Again.Attempt == FExternalChangeQueue::MaxAttempts);
+		TestFalse(TEXT("And does not requeue it"), Queue.IsChangePending(PkgA));
 		Queue.OnPackageRemoved(PkgA, /*bAuditExists*/ false, 71.0);
 		TestFalse(TEXT("A removal un-parks"), Queue.IsParked(PkgA));
 
@@ -282,6 +284,34 @@ bool FFathomAuditChangeQueueTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("NotAudited never deletes"), FExternalChangeQueue::ShouldDeleteAudit(true, EDiskPackageVerdict::NotAudited));
 		TestFalse(TEXT("An unknown class never deletes"), FExternalChangeQueue::ShouldDeleteAudit(true, EDiskPackageVerdict::Retry));
 		TestFalse(TEXT("A loadable package never deletes"), FExternalChangeQueue::ShouldDeleteAudit(true, EDiskPackageVerdict::Load));
+		TestTrue(TEXT("Unclassified, absent deletes"), FExternalChangeQueue::ShouldDeleteAudit(false));
+		TestFalse(TEXT("Unclassified, present keeps"), FExternalChangeQueue::ShouldDeleteAudit(true));
+	}
+
+	// The orphan sweep: its predicate, and when it may run.
+	{
+		int32 SourceChecks = 0;
+		const auto Exists = [&SourceChecks]() { ++SourceChecks; return true; };
+		const auto Absent = [&SourceChecks]() { ++SourceChecks; return false; };
+		TestTrue(TEXT("Not auditable: swept"), FExternalChangeQueue::ShouldSweepAudit(false, false, true, Exists));
+		TestTrue(TEXT("No registry assets: swept"), FExternalChangeQueue::ShouldSweepAudit(true, false, false, Exists));
+		TestTrue(TEXT("Source gone: swept"), FExternalChangeQueue::ShouldSweepAudit(true, false, true, Absent));
+		TestFalse(TEXT("Registered and on disk: kept"), FExternalChangeQueue::ShouldSweepAudit(true, false, true, Exists));
+		SourceChecks = 0;
+		TestFalse(TEXT("Pending: kept, whatever else holds"), FExternalChangeQueue::ShouldSweepAudit(true, true, false, Absent));
+		TestFalse(TEXT("Pending even if not auditable"), FExternalChangeQueue::ShouldSweepAudit(false, true, false, Absent));
+		TestEqual(TEXT("A pending package is never statted"), SourceChecks, 0);
+
+		// Mid-sync: Removed arrives while the re-added file is still in the gatherer.
+		FExternalChangeQueue Queue;
+		TestTrue(TEXT("A quiet, idle registry may be swept"), Queue.CanSweepNow(100.0, /*bRegistryGathering*/ false));
+		TestFalse(TEXT("Not while the registry gathers"), Queue.CanSweepNow(100.0, /*bRegistryGathering*/ true));
+		Queue.NoteRegistryEvent(200.0);
+		TestFalse(TEXT("Not within a gap of an event"), Queue.CanSweepNow(200.0 + Gap - 0.1, false));
+		Queue.OnPackageRemoved(PkgA, /*bAuditExists*/ true, 200.0);
+		TestFalse(TEXT("Not while a change is pending, however quiet"), Queue.CanSweepNow(1000.0, false));
+		Queue.TakeBatch();
+		TestTrue(TEXT("Once drained and quiet"), Queue.CanSweepNow(200.0 + Gap, false));
 	}
 
 	// Fathom.Audit.WatchExternalChanges 0.
@@ -360,9 +390,9 @@ bool FFathomAuditIncrementalBatchTest::RunTest(const FString& Parameters)
 	Queue.OnPackageChanged(Redirector, 0.0);
 	Queue.OnPackageChanged(TargetPkg, 0.0);
 	FIncrementalPlan Plan = PlanFrom(Queue.TakeBatch());
-	TestEqual(TEXT("Two auditable entries"), Plan.Entries.Num(), 2);
-	TestEqual(TEXT("One package read for the load guard only"), Plan.GuardOnly.Num(), 1);
+	TestEqual(TEXT("Two auditable entries; the package outside the audited roots is left out"), Plan.Entries.Num(), 2);
 	TestTrue(TEXT("Nothing absent"), Plan.SourceAbsent.IsEmpty());
+	TestEqual(TEXT("Neither has an audit yet"), Plan.NumWithoutAudit, 2);
 	const FStaleCheckEntry* ChangedEntry = Plan.Entries.FindByPredicate([&](const FStaleCheckEntry& E) { return E.PackageName == Changed.ToString(); });
 	if (!TestNotNull(TEXT("The changed package is planned"), ChangedEntry))
 	{
@@ -382,7 +412,7 @@ bool FFathomAuditIncrementalBatchTest::RunTest(const FString& Parameters)
 	// A sync replaces the file: stale, with the disk data the gate classifies.
 	IFileManager::Get().Copy(*FileFor(Changed), *FileFor(Revision2));
 	{
-		const FStaleHashResult Result = Hash(Plan.Entries, Plan.GuardOnly);
+		const FStaleHashResult Result = Hash(Plan.Entries);
 		const FStaleCheckEntry* Stale = Result.StaleEntries.FindByPredicate([&](const FStaleCheckEntry& E) { return E.PackageName == Changed.ToString(); });
 		if (TestNotNull(TEXT("The replaced file is stale"), Stale) && TestTrue(TEXT("With disk data"), Stale->Disk.IsValid() && Stale->Disk->bHasPackageData))
 		{
@@ -402,9 +432,6 @@ bool FFathomAuditIncrementalBatchTest::RunTest(const FString& Parameters)
 				&& FExternalChangeQueue::ShouldDeleteAudit(true, Verdict));
 		}
 
-		TestTrue(TEXT("The guard-only package is read from disk"),
-			Result.GuardAssets.ContainsByPredicate([&](const FAssetData& Asset) { return Asset.PackageName == TargetPkg; }));
-		TestTrue(TEXT("A curve is load-safe"), Result.GuardAssets.Num() > 0 && FAuditLoadGuard::IsLoadSafeBlueprintAsset(Result.GuardAssets[0]));
 	}
 
 	// No audit: an empty expected hash always differs, so the file is read.

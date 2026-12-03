@@ -71,6 +71,14 @@ int32 FExternalChangeQueue::RequeueBlockedBy(const TSet<FName>& Blocking, const 
 FRetryOutcome FExternalChangeQueue::NoteRetry(FName Package, double Now)
 {
 	FRetryOutcome Outcome;
+	if (Parked.Contains(Package))
+	{
+		// A write requeue can still arrive for a parked package; it is not another attempt.
+		Outcome.Attempt = GetRetryCount(Package);
+		Outcome.bParked = true;
+		Outcome.bAlreadyParked = true;
+		return Outcome;
+	}
 	Outcome.Attempt = ++RetryCounts.FindOrAdd(Package);
 	if (Outcome.Attempt >= MaxAttempts)
 	{
@@ -177,9 +185,23 @@ double FExternalChangeQueue::SecondsSinceEvent(double Now) const
 	return LastEventTime.IsSet() ? Now - *LastEventTime : UE_DOUBLE_BIG_NUMBER;
 }
 
-bool FExternalChangeQueue::ShouldDeleteAudit(bool bSourceExists, EDiskPackageVerdict Verdict)
+bool FExternalChangeQueue::ShouldDeleteAudit(bool bSourceExists, TOptional<EDiskPackageVerdict> Verdict)
 {
-	return !bSourceExists || Verdict == EDiskPackageVerdict::Delete;
+	return !bSourceExists || (Verdict.IsSet() && *Verdict == EDiskPackageVerdict::Delete);
+}
+
+bool FExternalChangeQueue::ShouldSweepAudit(bool bAuditable, bool bPending, bool bRegistryHasAssets, TFunctionRef<bool()> SourceExists)
+{
+	if (bPending)
+	{
+		return false;
+	}
+	return !bAuditable || !bRegistryHasAssets || !SourceExists();
+}
+
+bool FExternalChangeQueue::CanSweepNow(double Now, bool bRegistryGathering) const
+{
+	return !bRegistryGathering && !HasPending() && SecondsSinceEvent(Now) >= QuietGapSeconds;
 }
 
 void FExternalChangeQueue::AddPending(TSet<FName>& Set, FName Package, double Now)

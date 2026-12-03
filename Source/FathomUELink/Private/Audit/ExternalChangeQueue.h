@@ -41,6 +41,9 @@ struct FRetryOutcome
 
 	/** This attempt was the last: the package is parked until an event or Fathom.Reaudit. */
 	bool bParked = false;
+
+	/** It was parked already: nothing was counted, and there is nothing new to report. */
+	bool bAlreadyParked = false;
 };
 
 /**
@@ -155,11 +158,28 @@ public:
 	double SecondsSinceEvent(double Now) const;
 
 	/**
-	 * The delete rule: an audit is deleted only when its source is absent or
-	 * the package on disk is now a redirector (Delete). NotAudited never
-	 * deletes, and neither does an unknown class (Retry).
+	 * The delete rule, which every in-session delete goes through: an audit is
+	 * deleted only when its source is absent or the package on disk is now a
+	 * redirector (Delete). NotAudited never deletes, and neither does an
+	 * unknown class (Retry). Verdict is unset when the file was not classified.
 	 */
-	static bool ShouldDeleteAudit(bool bSourceExists, EDiskPackageVerdict Verdict);
+	static bool ShouldDeleteAudit(bool bSourceExists, TOptional<EDiskPackageVerdict> Verdict = {});
+
+	/**
+	 * The orphan sweep's rule for one audit file: never while its package has
+	 * a change or removal pending; otherwise when the package is no longer
+	 * auditable, the registry has no assets for it, or its source is gone
+	 * (SourceExists is called only if the rest leaves it open).
+	 */
+	static bool ShouldSweepAudit(bool bAuditable, bool bPending, bool bRegistryHasAssets, TFunctionRef<bool()> SourceExists);
+
+	/**
+	 * May the orphan sweep run now: nothing pending, the registry quiet for a
+	 * gap, and not gathering. Mid-sync, a package can be Removed while its new
+	 * file is still in the gatherer, and "no registry assets" would delete a
+	 * valid audit.
+	 */
+	bool CanSweepNow(double Now, bool bRegistryGathering) const;
 
 private:
 	void AddPending(TSet<FName>& Set, FName Package, double Now);

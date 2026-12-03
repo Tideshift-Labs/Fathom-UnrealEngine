@@ -93,30 +93,6 @@ FStaleHashResult StaleCheckWorker::ComputeStaleEntries(FStaleHashJob Job, TShare
 		}
 	}
 
-	// Load guard only: there is no audit to compare with, so every one is read.
-	// Only changed packages get here, which keeps the read's leak to them.
-	for (const FStaleCheckEntry& Guard : Job.GuardOnly)
-	{
-		if (IsCancelled())
-		{
-			return Result;
-		}
-		FAuditPackageReadOptions ReadOptions;
-		ReadOptions.AssetRegistry = AssetRegistry;
-		ReadOptions.PackageName = FName(*Guard.PackageName);
-		ReadOptions.bForce = true;
-		ReadOptions.Cancel = &bCancel.Get();
-		FAuditPackageReadResult Read = AuditPackageRead::ReadPackage(Guard.SourcePath, ReadOptions);
-		if (Read.Status == EAuditPackageReadStatus::Ok && Read.Disk.bHasPackageData)
-		{
-			Result.GuardAssets.Append(MoveTemp(Read.Disk.Assets));
-		}
-		else if (Read.NeedsRetry())
-		{
-			Result.FailedReads.Add(ReadOptions.PackageName);
-		}
-	}
-
 	return Result;
 }
 
@@ -167,22 +143,21 @@ FIncrementalPlan StaleCheckWorker::PlanIncrementalBatch(const FExternalChangeBat
 			Plan.SourceAbsent.Add(Package);
 			return;
 		}
-		if (IsAuditable(PackageName))
+		if (!IsAuditable(PackageName))
 		{
-			if (bAsset)
-			{
-				Plan.Entries.Add(MakePackageEntry(Package));
-			}
-			else
-			{
-				Plan.MapOnly.Add(Package);
-			}
 			return;
 		}
-		FStaleCheckEntry Guard;
-		Guard.PackageName = PackageName;
-		Guard.SourcePath = bAsset ? AssetPath : MapPath;
-		Plan.GuardOnly.Add(MoveTemp(Guard));
+		if (!bAsset)
+		{
+			Plan.MapOnly.Add(Package);
+			return;
+		}
+		FStaleCheckEntry Entry = MakePackageEntry(Package);
+		if (!FileManager.FileExists(*Entry.AuditPath))
+		{
+			++Plan.NumWithoutAudit;
+		}
+		Plan.Entries.Add(MoveTemp(Entry));
 	};
 
 	for (const FName Package : Batch.Changed)

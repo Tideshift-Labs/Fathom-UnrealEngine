@@ -60,7 +60,7 @@ When the editor is running, the `UBlueprintAuditSubsystem` automatically re-audi
 
 ### External Changes (Automatic)
 
-Assets that change on disk while the editor runs, for example after a source control sync or a branch switch, are re-audited in the background. Fathom waits until the asset registry has reported no changes for 3 seconds (at most 2 minutes) before hashing the changed files, and starts loading only once no change has arrived for 3 seconds (at most 5 minutes), so a sync in progress is not read half-written. A file Fathom saved itself is hashed and skipped without loading. An asset that is loaded in the editor and whose file changed underneath it is not audited from memory; its audit stays stale until the asset is reloaded or saved.
+Assets that change on disk while the editor runs, for example after a source control sync or a branch switch, are re-audited in the background. Fathom waits until the asset registry has reported no changes for 3 seconds (at most 2 minutes) before hashing the changed files, and starts loading only once no change has arrived for 3 seconds (at most 5 minutes), so a sync in progress is not read half-written. A file saved in the editor is hashed and skipped without loading. An asset that is loaded in the editor and whose file changed underneath it is not audited from memory; its audit stays stale until the asset is reloaded or saved.
 
 When an asset is deleted or renamed outside the editor, its audit is removed once its source file is gone, or once the file is a redirector. A file that fails to read or load is retried with the next batch and set aside after 5 attempts; any later change to it, or `Fathom.Reaudit`, tries again.
 
