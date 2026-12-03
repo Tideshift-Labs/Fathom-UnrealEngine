@@ -160,8 +160,8 @@ private:
 
 	/**
 	 * Re-audit a single stale entry on the game thread: the re-audit gate, then
-	 * LoadObject + Gather + dispatch background serialize/write, then PR3b's
-	 * loader reset. Always called one entry per ticker callback so the engine
+	 * LoadObject + Gather + dispatch background serialize/write. The packages
+	 * it loads join the run's PR3b loader reset. Always called one entry per ticker callback so the engine
 	 * tick keeps running between entries.
 	 */
 	void ProcessSingleStaleEntry(const FStaleCheckEntry& Entry);
@@ -170,12 +170,14 @@ private:
 	void NoteRetry(FName Package, const FString& Reason);
 
 	/**
-	 * PR3b: release the file handles of witnessed packages Fathom's own loads
-	 * pulled in, as the engine does before source control operations. Done now
-	 * unless async loading is in flight, which ResetLoaders would flush; then
-	 * on a later tick.
+	 * PR3b: release the file handles of witnessed packages the run's loads
+	 * pulled in, as the engine does before source control operations. Once per
+	 * run (and at GC boundaries), not per entry: a later entry importing a reset
+	 * package relinks it, which costs a reload of its summary and reopens the
+	 * file anyway. Done now unless async loading is in flight, which
+	 * ResetLoaders would flush; then on a later tick.
 	 */
-	void QueueLoaderReset(TArray<TWeakObjectPtr<UPackage>>&& Packages);
+	void ReleaseRunLoaders();
 
 	/** Reset the pending packages that still qualify. False, keeping them, while async loading is in flight. */
 	bool TryResetPendingLoaders();
@@ -297,6 +299,13 @@ private:
 
 	/** Stale entries left for a later run because a read, a load or a file was not settled. */
 	int32 StaleRetryCount = 0;
+
+	/** The run's deferred and retried packages, for the summary. */
+	TArray<FName> RunDeferredPackages;
+	TArray<FName> RunRetriedPackages;
+
+	/** FExternalChangeState::GetNumBenignRelinks when the run started. */
+	int32 BenignRelinksAtRunStart = 0;
 	int32 AssetsSinceGC = 0;
 	int32 TickFrameCounter = 0;
 	double StaleCheckStartTime = 0.0;
@@ -361,8 +370,8 @@ private:
 	TSet<FTopLevelAssetPath> RunBlueprintClasses;
 	TSet<FTopLevelAssetPath> RunDataAssetClasses;
 
-	/** PR3b: packages waiting for their loaders to be reset. */
-	TArray<TWeakObjectPtr<UPackage>> PendingLoaderResets;
+	/** PR3b: witnessed packages the run's loads pulled in, waiting for their loaders to be reset. */
+	TSet<TWeakObjectPtr<UPackage>> PendingLoaderResets;
 	FTSTicker::FDelegateHandle LoaderResetTickerHandle;
 
 	// --- Constants ---

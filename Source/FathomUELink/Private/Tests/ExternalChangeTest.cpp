@@ -25,6 +25,7 @@
 #include "Misc/ScopeExit.h"
 #include "UObject/Linker.h"
 #include "UObject/LinkerLoad.h"
+#include "UObject/ObjectRedirector.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
 #include "UObject/UObjectGlobals.h"
@@ -93,6 +94,32 @@ namespace
 		Args.bSlowTask = false;
 		Args.Error = GWarn;
 		const bool bSaved = UPackage::SavePackage(Package, Curve, *File, Args);
+		ReleasePackage(Package);
+		return bSaved ? FName(*Name) : NAME_None;
+	}
+
+	/**
+	 * Save a package holding a redirector named AssetName to Target, a hard
+	 * import, to Dir/AssetName.uasset, and release it. Returns the package
+	 * name, or None on failure.
+	 */
+	FName SaveRedirectorPackage(const FString& Dir, const TCHAR* AssetName, UObject* Target)
+	{
+		const FString File = Dir / FString(AssetName) + FPackageName::GetAssetPackageExtension();
+		FString Name;
+		if (!FPackageName::TryConvertFilenameToLongPackageName(File, Name))
+		{
+			return NAME_None;
+		}
+		UPackage* Package = CreatePackage(*Name);
+		UObjectRedirector* Redirector = NewObject<UObjectRedirector>(Package, AssetName, RF_Public | RF_Standalone);
+		Redirector->DestinationObject = Target;
+
+		FSavePackageArgs Args;
+		Args.TopLevelFlags = RF_Standalone;
+		Args.bSlowTask = false;
+		Args.Error = GWarn;
+		const bool bSaved = UPackage::SavePackage(Package, Redirector, *File, Args);
 		ReleasePackage(Package);
 		return bSaved ? FName(*Name) : NAME_None;
 	}
@@ -206,9 +233,11 @@ bool FFathomAuditWitnessTest::RunTest(const FString& Parameters)
 	}
 
 	// A relink from the same file is benign: only the linker moves.
+	TestEqual(TEXT("No benign relink yet"), State.GetNumBenignRelinks(), 0);
 	State.RecordEndLoad(Package, StatA, HashOne, FakeLinker(0x2000));
 	TestTrue(TEXT("A benign relink updates the linker"), State.FindRecord(Package).Record->Linker == FakeLinker(0x2000));
 	TestFalse(TEXT("A benign relink is not relinked"), State.FindRecord(Package).Record->bRelinked);
+	TestEqual(TEXT("A benign relink is counted"), State.GetNumBenignRelinks(), 1);
 
 	// A relink from a file that differs is not, and the record keeps the old values.
 	State.RecordEndLoad(Package, StatB, HashOne, FakeLinker(0x3000));
@@ -229,7 +258,7 @@ bool FFathomAuditWitnessTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("A relink with no stat is relinked"), State.FindRecord(Package).Record->bRelinked);
 
 	// The pre-init snapshot: an end-load marks it relinked and creates no witness.
-	State.RecordSnapshot(PreInit, StatA, HashOne, FakeLinker(0x6000));
+	State.RecordSnapshot(PreInit, HashOne, FakeLinker(0x6000));
 	{
 		const FWitnessLookup Lookup = State.FindRecord(PreInit);
 		TestTrue(TEXT("A snapshot record is found"), Lookup.Record != nullptr && !Lookup.bPostInit);
@@ -249,17 +278,62 @@ bool FFathomAuditWitnessTest::RunTest(const FString& Parameters)
 			Lookup.Record != nullptr && Lookup.bPostInit && !Lookup.Record->bRelinked);
 	}
 
-	// Capture around a load: each witnessed package once, nothing outside it.
-	State.RecordEndLoad(Package, StatB, HashTwo, nullptr);
+	// Capture around a load: each witnessed package once, nothing outside it,
+	// and the residents it relinked.
+	UPackage* const Fresh = MakeMemoryPackage(Root / TEXT("Fresh"));
+	ON_SCOPE_EXIT { ReleasePackage(Fresh); };
+	State.RecordLoadedPathSave(Package, StatB, HashTwo, nullptr);
 	State.BeginCapture();
-	State.RecordEndLoad(Package, StatB, HashTwo, nullptr);
-	State.RecordEndLoad(Package, StatB, HashTwo, nullptr);
+	State.RecordEndLoad(Package, StatA, HashTwo, nullptr);
+	State.RecordEndLoad(Package, StatA, HashTwo, nullptr);
 	State.RecordEndLoad(PreInit, StatB, HashTwo, nullptr);
-	const TArray<TWeakObjectPtr<UPackage>> Captured = State.EndCapture();
-	TestEqual(TEXT("Capture lists each package once"), Captured.Num(), 2);
+	State.RecordEndLoad(Fresh, StatA, HashOne, nullptr);
+	const FLoadCapture Captured = State.EndCapture();
+	TestEqual(TEXT("Capture lists each package once"), Captured.Packages.Num(), 3);
+	TestTrue(TEXT("A resident the capture relinked is reported"), Captured.RelinkedResidents.Contains(Package->GetFName()));
+	TestFalse(TEXT("A benign relink is not"), Captured.RelinkedResidents.Contains(PreInit->GetFName()));
+	TestFalse(TEXT("Nor a first load"), Captured.RelinkedResidents.Contains(Fresh->GetFName()));
 	State.RecordEndLoad(Package, StatB, HashTwo, nullptr);
 	State.BeginCapture();
-	TestEqual(TEXT("Nothing is captured from before BeginCapture"), State.EndCapture().Num(), 0);
+	{
+		const FLoadCapture Empty = State.EndCapture();
+		TestTrue(TEXT("Nothing is captured from before BeginCapture"), Empty.Packages.IsEmpty() && Empty.RelinkedResidents.IsEmpty());
+	}
+
+	// The snapshot skips packages that never ended loading.
+	{
+		FExternalChangeState Snapshotted = MakeTestState();
+		Snapshotted.TakeSnapshot();
+		TestNull(TEXT("A package created in memory is not in the snapshot"), Snapshotted.FindRecord(Package).Record);
+	}
+
+	// Late extension classes: their resident packages join the snapshot.
+	{
+		// Marked end-loaded by hand: a real load would need a GC first, which
+		// would trip over other tests' garbage.
+		UPackage* const Late = MakeMemoryPackage(Root / TEXT("LateCurve"));
+		Late->SetHasBeenEndLoaded(true);
+		ON_SCOPE_EXIT { ReleasePackage(Late); };
+		{
+			FExternalChangeState ExtensionsOnly({}, /*bIncludeExtensionClasses*/ true);
+			ExtensionsOnly.TakeSnapshot();
+			TestNull(TEXT("Curves are not witnessed before the extension registers"), ExtensionsOnly.FindRecord(Late).Record);
+
+			const FName LateExtension(TEXT("FathomLateWitnessTestExtension"));
+			FAuditExtensionRegistry::FExtension Extension;
+			Extension.Name = LateExtension;
+			Extension.WitnessClasses = { UCurveFloat::StaticClass() };
+			FAuditExtensionRegistry::Get().RegisterExtension(MoveTemp(Extension));
+			ON_SCOPE_EXIT { FAuditExtensionRegistry::Get().UnregisterExtension(LateExtension); };
+
+			ExtensionsOnly.SnapshotLateExtensionClasses();
+			const FWitnessLookup Lookup = ExtensionsOnly.FindRecord(Late);
+			TestTrue(TEXT("A resident package of a late class is snapshotted"), Lookup.Record != nullptr && !Lookup.bPostInit);
+			const int32 Records = ExtensionsOnly.NumSnapshotRecords();
+			ExtensionsOnly.SnapshotLateExtensionClasses();
+			TestEqual(TEXT("Nothing new registered, nothing new recorded"), ExtensionsOnly.NumSnapshotRecords(), Records);
+		}
+	}
 
 	// A record belongs to its UPackage: once that is gone, the name is free.
 	{
@@ -394,7 +468,11 @@ bool FFathomAuditIdentityTest::RunTest(const FString& Parameters)
 		Facts.bOpenLoaderLocksFile = true;
 		Facts.CurrentLinker = FakeLinker(0x1000);
 		Facts.bCurrentLinkerHasLoader = true;
+		Facts.bCurrentLinkerMatchesFile = true;
 		TestTrue(TEXT("(c) holds for the recorded linker with its loader, snapshot included"), AuditIdentity::ClauseC(Facts));
+		FIdentityFacts OtherFile = Facts;
+		OtherFile.bCurrentLinkerMatchesFile = false;
+		TestFalse(TEXT("(c) needs the linker to read the file being judged"), AuditIdentity::ClauseC(OtherFile));
 		FIdentityFacts Unlocked = Facts;
 		Unlocked.bOpenLoaderLocksFile = false;
 		TestFalse(TEXT("(c) needs a loader that locks the file"), AuditIdentity::ClauseC(Unlocked));
@@ -458,7 +536,17 @@ bool FFathomAuditIdentityTest::RunTest(const FString& Parameters)
 		PreInit.bOpenLoaderLocksFile = true;
 		PreInit.CurrentLinker = FakeLinker(0x1000);
 		PreInit.bCurrentLinkerHasLoader = true;
+		PreInit.bCurrentLinkerMatchesFile = true;
 		TestTrue(TEXT("Legacy pre-init with its loader attached: (c)"), AuditIdentity::Evaluate(PreInit, false) == EVerdict::Verified);
+
+		// A read summary that proves a change beats every clause.
+		PreInit.DiskSummary = &LegacyOther;
+		TestTrue(TEXT("(c) does not hide a disk hash that differs"), AuditIdentity::Evaluate(PreInit, false) == EVerdict::Changed);
+		FIdentityFacts StatOnly = Base;
+		StatOnly.DiskSummary = &ContentOther;
+		TestTrue(TEXT("Nor does a dependency's matching stat"), AuditIdentity::Evaluate(StatOnly, true) == EVerdict::Changed);
+		StatOnly.DiskSummary = &Invalid;
+		TestTrue(TEXT("An invalid summary proves no change"), AuditIdentity::Evaluate(StatOnly, true) == EVerdict::Verified);
 	}
 
 	// Clause (c)'s environment follows file.allowdeleteopenfiles at runtime (5.7+).
@@ -522,12 +610,13 @@ bool FFathomAuditGateTest::RunTest(const FString& Parameters)
 
 	State.BeginCapture();
 	TargetPkg = LoadPackage(nullptr, *Target.ToString(), LOAD_None);
-	const TArray<TWeakObjectPtr<UPackage>> Captured = State.EndCapture();
+	const FLoadCapture Captured = State.EndCapture();
 	if (!TestNotNull(TEXT("Loaded the target"), TargetPkg))
 	{
 		return false;
 	}
-	TestTrue(TEXT("The load's end-load was captured"), Captured.Contains(TWeakObjectPtr<UPackage>(TargetPkg)));
+	TestTrue(TEXT("The load's end-load was captured"), Captured.Packages.Contains(TWeakObjectPtr<UPackage>(TargetPkg)));
+	TestTrue(TEXT("A first load relinks nothing resident"), Captured.RelinkedResidents.IsEmpty());
 
 	const FWitnessLookup Witness = State.FindRecord(TargetPkg);
 	if (!TestNotNull(TEXT("The end-load recorded a witness"), Witness.Record))
@@ -540,25 +629,42 @@ bool FFathomAuditGateTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("It records the in-memory saved hash"), Witness.Record->SavedHash == TargetPkg->GetSavedHash());
 	TestTrue(TEXT("Which is the file's summary hash"), Witness.Record->SavedHash == AuditPackageRead::ReadSummaryFromFile(TargetFile).SavedHash);
 	const bool bHadLinker = FLinkerLoad::FindExistingLinkerForPackage(TargetPkg) != nullptr;
+#if PLATFORM_WINDOWS
+	// (c)'s premise, which every editor load on Windows has to meet.
+	TestTrue(TEXT("A loaded package keeps its linker"), bHadLinker);
+#endif
 	if (bHadLinker)
 	{
 		TestTrue(TEXT("A loaded, linked, witnessed package qualifies for the loader reset"), State.QualifiesForLoaderReset(TargetPkg));
 
 		// (c) on a real load: the end-load recorded the linker the package still has.
-		const FIdentityFacts Live = State.MakeFacts(TargetPkg, FAuditFileStat::Read(TargetFile), nullptr, /*bOpenLoaderLocksFile*/ true);
-		AddInfo(FString::Printf(TEXT("After the load: linker attached, loader %s"), Live.bCurrentLinkerHasLoader ? TEXT("open") : TEXT("closed")));
+		const FIdentityFacts Live = State.MakeFacts(TargetPkg, TargetFile, FAuditFileStat::Read(TargetFile), nullptr, /*bOpenLoaderLocksFile*/ true);
 		TestTrue(TEXT("The witness recorded the current linker"), Live.CurrentLinker == Witness.Record->Linker);
+		TestTrue(TEXT("The linker reads the target's file"), Live.bCurrentLinkerMatchesFile);
 		TestEqual(TEXT("(c) holds exactly when the loader is open"), AuditIdentity::ClauseC(Live), Live.bCurrentLinkerHasLoader);
+		const FIdentityFacts Elsewhere = State.MakeFacts(TargetPkg, FileFor(Revision), FAuditFileStat::Read(FileFor(Revision)), nullptr, true);
+		TestFalse(TEXT("The linker does not vouch for another file"), Elsewhere.bCurrentLinkerMatchesFile || AuditIdentity::ClauseC(Elsewhere));
 
 #if PLATFORM_WINDOWS
-		// (c)'s premise: an open loader keeps an external tool from writing the file.
-		if (Live.bCurrentLinkerHasLoader && AuditIdentity::OpenLoaderLocksFile())
+		TestTrue(TEXT("The loader stays open after the load"), Live.bCurrentLinkerHasLoader);
+		// An open loader keeps an external tool from writing the file.
+		if (AuditIdentity::OpenLoaderLocksFile())
 		{
 			TestTrue(TEXT("The open loader blocks overwriting the file"),
 				IFileManager::Get().Copy(*TargetFile, *FileFor(Revision), /*bReplace*/ true) != COPY_OK);
 			TestTrue(TEXT("And the file is untouched"), FAuditFileStat::Read(TargetFile) == OriginalStat);
 		}
+		else
+		{
+			AddInfo(TEXT("Open loaders do not lock files in this configuration; skipped the overwrite check"));
+		}
 #endif
+
+		// A save to another path keeps the linker, which then vouches for nothing.
+		State.HandleLoadedPathSave(TargetPkg, FileFor(Revision));
+		TestNull(TEXT("A save elsewhere records no linker"), State.FindRecord(TargetPkg).Record->Linker);
+		State.HandleLoadedPathSave(TargetPkg, TargetFile);
+		TestTrue(TEXT("A save to the linker's own file records it"), State.FindRecord(TargetPkg).Record->Linker == Live.CurrentLinker);
 	}
 	else
 	{
@@ -582,7 +688,13 @@ bool FFathomAuditGateTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("And is listed as verified"),
 		Unchanged.Verified.ContainsByPredicate([Target](const FReauditVerifiedResident& V) { return V.Package == Target; }));
 	FString Reason;
-	TestTrue(TEXT("Nothing changed, so it re-validates"), ReauditGate::RevalidateAfterLoad(Unchanged, State, Reason));
+	TestTrue(TEXT("Nothing changed, so it re-validates"), ReauditGate::RevalidateAfterLoad(Unchanged, FLoadCapture(), State, Reason));
+	{
+		FLoadCapture RelinkedOther;
+		RelinkedOther.RelinkedResidents.Add(FName(TEXT("/Temp/FathomGate/NotWalked")));
+		TestFalse(TEXT("A resident the load relinked fails re-validation, walked or not"),
+			ReauditGate::RevalidateAfterLoad(Unchanged, RelinkedOther, State, Reason));
+	}
 
 	// A relink makes it unverifiable; disk still matches, so not changed.
 	State.MarkRelinked(TargetPkg);
@@ -591,7 +703,7 @@ bool FFathomAuditGateTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("A relinked resident entry is deferred"), Relinked.Outcome == EReauditGateOutcome::Deferred);
 		TestTrue(TEXT("As unverifiable"), Relinked.Deferral.Reason == EReauditDeferReason::Unverifiable);
 		TestEqual(TEXT("Blocked by itself"), Relinked.Deferral.BlockingPackage, Target);
-		TestFalse(TEXT("A relink during the load fails re-validation"), ReauditGate::RevalidateAfterLoad(Unchanged, State, Reason));
+		TestFalse(TEXT("A relink during the load fails re-validation"), ReauditGate::RevalidateAfterLoad(Unchanged, FLoadCapture(), State, Reason));
 	}
 	State.HandleLoadedPathSave(TargetPkg, TargetFile);
 
@@ -628,6 +740,40 @@ bool FFathomAuditGateTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Blocked by the dependency"), Result.Deferral.BlockingPackage, Target);
 	}
 	TargetPkg->SetDirtyFlag(false);
+
+	// A resident witnessed dependency with no file to compare against: no
+	// retry can help, so it defers.
+	{
+		const FString Unmounted = FString::Printf(TEXT("/FathomUnmounted%s/Dep"), *FGuid::NewGuid().ToString());
+		UPackage* const NoFile = MakeMemoryPackage(Unmounted);
+		ON_SCOPE_EXIT { ReleasePackage(NoFile); };
+		NoFile->SetDirtyFlag(false);
+		State.RecordEndLoad(NoFile, TOptional<FAuditFileStat>(), FIoHash(), nullptr);
+		FStaleCheckEntry WithUnmounted = Dependent;
+		FDiskPackageInfo Disk = *Dependent.Disk;
+		Disk.Dependencies.Add(NoFile->GetFName());
+		WithUnmounted.Disk = MakeShared<const FDiskPackageInfo>(MoveTemp(Disk));
+		TestTrue(TEXT("The unmounted package has no file path"), AuditIdentity::GetPackageFilePath(NoFile).IsEmpty());
+		const FReauditGateResult Result = ReauditGate::CheckBeforeLoad(WithUnmounted, Inputs);
+		TestTrue(TEXT("A dependency with no file defers"), Result.Outcome == EReauditGateOutcome::Deferred);
+		TestTrue(TEXT("As unverifiable"), Result.Deferral.Reason == EReauditDeferReason::Unverifiable);
+		TestEqual(TEXT("Blocked by it"), Result.Deferral.BlockingPackage, NoFile->GetFName());
+	}
+
+	// A garbage dependency is not resident.
+	{
+		UPackage* const Doomed = MakeMemoryPackage(Target.ToString() + TEXT("Doomed"));
+		Doomed->SetDirtyFlag(true);
+		FStaleCheckEntry WithDoomed = Dependent;
+		FDiskPackageInfo Disk = *Dependent.Disk;
+		Disk.Dependencies.Add(Doomed->GetFName());
+		WithDoomed.Disk = MakeShared<const FDiskPackageInfo>(MoveTemp(Disk));
+		TestTrue(TEXT("A live dirty dependency defers"),
+			ReauditGate::CheckBeforeLoad(WithDoomed, Inputs).Outcome == EReauditGateOutcome::Deferred);
+		ReleasePackage(Doomed);
+		TestTrue(TEXT("Once garbage, it is ignored"),
+			ReauditGate::CheckBeforeLoad(WithDoomed, Inputs).Outcome == EReauditGateOutcome::Proceed);
+	}
 
 	// A relinked dependency needs its summary, read once per (package, stat).
 	State.MarkRelinked(TargetPkg);
@@ -696,6 +842,110 @@ bool FFathomAuditGateTest::RunTest(const FString& Parameters)
 		FStaleCheckEntry NoData = Dependent;
 		NoData.Disk.Reset();
 		TestTrue(TEXT("An entry without disk data retries"), ReauditGate::CheckBeforeLoad(NoData, Inputs).Outcome == EReauditGateOutcome::Retry);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFathomAuditBenignRelinkTest, "Fathom.Audit.BenignRelink",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFathomAuditBenignRelinkTest::RunTest(const FString& Parameters)
+{
+	// What PR3b's reset costs a later entry: A imports B, B's loader is reset,
+	// then C imports B. B must come back through a relink from the same file,
+	// which is benign and keeps its witness clean.
+	const FString Dir = MakeTestDir(TEXT("FathomBenignRelink"));
+	ON_SCOPE_EXIT { IFileManager::Get().DeleteDirectory(*Dir, false, true); };
+
+	const FName B = SaveCurvePackage(Dir, TEXT("RelinkShared"), 1.0f);
+	if (!TestFalse(TEXT("Saved the shared package"), B.IsNone()))
+	{
+		return false;
+	}
+	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+	FName A;
+	FName C;
+	{
+		UPackage* const Shared = LoadPackage(nullptr, *B.ToString(), LOAD_None);
+		UObject* const SharedAsset = Shared != nullptr ? Shared->FindAssetInPackage() : nullptr;
+		if (!TestNotNull(TEXT("Loaded the shared package to reference it"), SharedAsset))
+		{
+			return false;
+		}
+		A = SaveRedirectorPackage(Dir, TEXT("RelinkFirst"), SharedAsset);
+		C = SaveRedirectorPackage(Dir, TEXT("RelinkSecond"), SharedAsset);
+		ResetLoaders(Shared);
+		ReleasePackage(Shared);
+	}
+	if (!TestFalse(TEXT("Saved the importing packages"), A.IsNone() || C.IsNone()))
+	{
+		return false;
+	}
+	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+	if (!TestNull(TEXT("The shared package left memory"), FindPackage(nullptr, *B.ToString())))
+	{
+		return false;
+	}
+
+	FExternalChangeState State = MakeTestState();
+	const FDelegateHandle EndLoadHandle = FCoreUObjectDelegates::OnEndLoadPackage.AddLambda(
+		[&State](const FEndLoadPackageContext& Context) { State.HandleEndLoad(Context.LoadedPackages); });
+	TArray<UPackage*> Loaded;
+	ON_SCOPE_EXIT
+	{
+		FCoreUObjectDelegates::OnEndLoadPackage.Remove(EndLoadHandle);
+		for (UPackage* Package : Loaded)
+		{
+			// ResetLoaders(nullptr) would reset every loader.
+			if (Package != nullptr)
+			{
+				ResetLoaders(Package);
+				ReleasePackage(Package);
+			}
+		}
+	};
+
+	Loaded.Add(LoadPackage(nullptr, *A.ToString(), LOAD_None));
+	UPackage* const SharedPkg = FindPackage(nullptr, *B.ToString());
+	if (!TestNotNull(TEXT("Loading A pulled in B"), SharedPkg))
+	{
+		return false;
+	}
+	Loaded.Add(SharedPkg);
+	const FWitnessLookup Before = State.FindRecord(SharedPkg);
+	if (!TestTrue(TEXT("B has a clean post-init witness"), Before.Record != nullptr && Before.bPostInit && !Before.Record->bRelinked))
+	{
+		return false;
+	}
+
+	// The gate's view of B before C's load, as it would verify it.
+	FReauditGateResult Gate;
+	FReauditVerifiedResident& Verified = Gate.Verified.AddDefaulted_GetRef();
+	Verified.Package = B;
+	Verified.Pkg = SharedPkg;
+	Verified.bPostInit = true;
+	Verified.Path = FileFor(B);
+	Verified.Stat = FAuditFileStat::Read(Verified.Path);
+
+	ResetLoaders(SharedPkg);
+	TestNull(TEXT("B's linker is gone"), FLinkerLoad::FindExistingLinkerForPackage(SharedPkg));
+
+	const int32 BenignBefore = State.GetNumBenignRelinks();
+	State.BeginCapture();
+	Loaded.Add(LoadPackage(nullptr, *C.ToString(), LOAD_None));
+	const FLoadCapture Capture = State.EndCapture();
+	TestNotNull(TEXT("Loaded C"), Loaded.Last());
+
+	TestTrue(TEXT("B's end-load fired during C's load"), Capture.Packages.Contains(TWeakObjectPtr<UPackage>(SharedPkg)));
+	TestEqual(TEXT("As a benign relink"), State.GetNumBenignRelinks(), BenignBefore + 1);
+	const FWitnessLookup After = State.FindRecord(SharedPkg);
+	TestTrue(TEXT("B's witness is still clean"), After.Record != nullptr && After.bPostInit && !After.Record->bRelinked);
+	TestTrue(TEXT("Nothing resident was relinked to another file"), Capture.RelinkedResidents.IsEmpty());
+	FString Reason;
+	TestTrue(TEXT("Re-validation passes"), ReauditGate::RevalidateAfterLoad(Gate, Capture, State, Reason));
+	if (!Reason.IsEmpty())
+	{
+		AddInfo(Reason);
 	}
 	return true;
 }

@@ -49,6 +49,31 @@ const TArray<FName>& FReauditWalkCache::GetRegistryHardDependencies(const IAsset
 	return RegistryHardDependencies.Add(Package, MoveTemp(Dependencies));
 }
 
+const TArray<FName>& FReauditWalkCache::GetRegistryClosure(const IAssetRegistry& Registry, FName Package)
+{
+	if (const TArray<FName>* Cached = RegistryClosures.Find(Package))
+	{
+		return *Cached;
+	}
+	TArray<FName> Closure;
+	TArray<FName> Pending = GetRegistryHardDependencies(Registry, Package);
+	TSet<FName> Visited;
+	Visited.Add(Package);
+	for (int32 Cursor = 0; Cursor < Pending.Num(); ++Cursor)
+	{
+		const FName Dependency = Pending[Cursor];
+		bool bAlreadyVisited = false;
+		Visited.Add(Dependency, &bAlreadyVisited);
+		if (bAlreadyVisited || Dependency.IsNone() || IsScriptPackage(Dependency))
+		{
+			continue;
+		}
+		Closure.Add(Dependency);
+		Pending.Append(GetRegistryHardDependencies(Registry, Dependency));
+	}
+	return RegistryClosures.Add(Package, MoveTemp(Closure));
+}
+
 bool FReauditWalkCache::GetSummary(FName Package, const FString& Path, const FAuditFileStat& CurrentStat, FAuditPackageSummary& OutSummary)
 {
 	if (const FCachedSummary* Cached = Summaries.Find(Package); Cached != nullptr && Cached->Stat == CurrentStat)
@@ -80,6 +105,7 @@ bool FReauditWalkCache::GetSummary(FName Package, const FString& Path, const FAu
 void FReauditWalkCache::Reset()
 {
 	RegistryHardDependencies.Reset();
+	RegistryClosures.Reset();
 	Summaries.Reset();
 	NumSummaryReads = 0;
 }
@@ -113,17 +139,27 @@ TArray<FName> ReauditGate::BuildClosure(FName EntryPackage, const FDiskPackageIn
 	TArray<FName> Closure;
 	TSet<FName> Visited;
 	Visited.Add(EntryPackage);
-	for (int32 Cursor = 0; Cursor < Pending.Num(); ++Cursor)
+	const auto Visit = [&Closure, &Visited](FName Package)
 	{
-		const FName Package = Pending[Cursor];
 		bool bAlreadyVisited = false;
 		Visited.Add(Package, &bAlreadyVisited);
-		if (bAlreadyVisited || Package.IsNone() || IsScriptPackage(Package))
+		if (!bAlreadyVisited && !Package.IsNone() && !IsScriptPackage(Package))
 		{
-			continue;
+			Closure.Add(Package);
+			return true;
 		}
-		Closure.Add(Package);
-		Pending.Append(Cache.GetRegistryHardDependencies(Registry, Package));
+		return false;
+	};
+	for (const FName Direct : Pending)
+	{
+		if (Visit(Direct))
+		{
+			// A closed set, so a later direct dependency inside it adds nothing.
+			for (const FName Package : Cache.GetRegistryClosure(Registry, Direct))
+			{
+				Visit(Package);
+			}
+		}
 	}
 	return Closure;
 }
@@ -154,12 +190,12 @@ FReauditGateResult ReauditGate::CheckBeforeLoad(const FStaleCheckEntry& Entry, c
 	// package's primary asset counts too: if the file's asset has another
 	// name, the gather would still select the resident one.
 	UPackage* const EntryPkg = FindPackage(nullptr, *Entry.PackageName);
-	const bool bEntryResident = EntryPkg != nullptr
+	const bool bEntryResident = IsValid(EntryPkg)
 		&& (Entry.Asset.IsAssetLoaded() || FLinkerLoad::FindExistingLinkerForPackage(EntryPkg) != nullptr
-			|| EntryPkg->FindAssetInPackage() != nullptr);
+			|| IsValid(EntryPkg->FindAssetInPackage()));
 	if (bEntryResident)
 	{
-		const FIdentityFacts Facts = State.MakeFacts(EntryPkg, Entry.Stat, &Entry.Disk->Summary, Inputs.bOpenLoaderLocksFile);
+		const FIdentityFacts Facts = State.MakeFacts(EntryPkg, Entry.SourcePath, Entry.Stat, &Entry.Disk->Summary, Inputs.bOpenLoaderLocksFile);
 		const AuditIdentity::EVerdict Verdict = AuditIdentity::Evaluate(Facts, /*bDependency*/ false);
 		if (Verdict != AuditIdentity::EVerdict::Verified)
 		{
@@ -177,17 +213,20 @@ FReauditGateResult ReauditGate::CheckBeforeLoad(const FStaleCheckEntry& Entry, c
 	// in: a new hard reference to an unloadable package is caught here,
 	// where the guard's own checks cover only the package itself.
 	Result.Closure = BuildClosure(EntryPackage, *Entry.Disk, Inputs.Registry, Inputs.Cache);
-	const auto IsUnloadable = [&Inputs](FName Package)
+	if (Inputs.IsUnloadable || FAuditLoadGuard::HasUnloadablePackages())
 	{
-		return Inputs.IsUnloadable ? Inputs.IsUnloadable(Package) : FAuditLoadGuard::IsUnloadable(Package.ToString());
-	};
-	for (const FName Package : Result.Closure)
-	{
-		if (IsUnloadable(Package))
+		const auto IsUnloadable = [&Inputs](FName Package)
 		{
-			Result.Outcome = EReauditGateOutcome::SkippedLoadGuard;
-			Result.SkippedPackage = Package;
-			return Result;
+			return Inputs.IsUnloadable ? Inputs.IsUnloadable(Package) : FAuditLoadGuard::IsUnloadable(Package.ToString());
+		};
+		for (const FName Package : Result.Closure)
+		{
+			if (IsUnloadable(Package))
+			{
+				Result.Outcome = EReauditGateOutcome::SkippedLoadGuard;
+				Result.SkippedPackage = Package;
+				return Result;
+			}
 		}
 	}
 
@@ -196,8 +235,9 @@ FReauditGateResult ReauditGate::CheckBeforeLoad(const FStaleCheckEntry& Entry, c
 	// blackboards, parent graphs), wherever they live.
 	for (const FName Package : Result.Closure)
 	{
+		// FindWitnessAsset treats a garbage package or asset as not resident.
 		UPackage* const DepPkg = FindPackage(nullptr, *Package.ToString());
-		if (DepPkg == nullptr || State.FindWitnessAsset(DepPkg) == nullptr)
+		if (State.FindWitnessAsset(DepPkg) == nullptr)
 		{
 			continue;
 		}
@@ -207,8 +247,13 @@ FReauditGateResult ReauditGate::CheckBeforeLoad(const FStaleCheckEntry& Entry, c
 		}
 
 		const FString Path = AuditIdentity::GetPackageFilePath(DepPkg);
+		if (Path.IsEmpty())
+		{
+			// No file to compare with, now or on a later try.
+			return MakeDeferred(MoveTemp(Result), EReauditDeferReason::Unverifiable, Package);
+		}
 		const TOptional<FAuditFileStat> Stat = FAuditFileStat::Read(Path);
-		FIdentityFacts Facts = State.MakeFacts(DepPkg, Stat, nullptr, Inputs.bOpenLoaderLocksFile);
+		FIdentityFacts Facts = State.MakeFacts(DepPkg, Path, Stat, nullptr, Inputs.bOpenLoaderLocksFile);
 		AuditIdentity::EVerdict Verdict = AuditIdentity::Evaluate(Facts, /*bDependency*/ true);
 
 		FAuditPackageSummary Summary;
@@ -217,7 +262,7 @@ FReauditGateResult ReauditGate::CheckBeforeLoad(const FStaleCheckEntry& Entry, c
 			if (!Stat.IsSet())
 			{
 				// Gone from disk while memory still has it: that is a change.
-				if (!Path.IsEmpty() && !IFileManager::Get().FileExists(*Path))
+				if (!IFileManager::Get().FileExists(*Path))
 				{
 					return MakeDeferred(MoveTemp(Result), EReauditDeferReason::Changed, Package);
 				}
@@ -246,8 +291,17 @@ FReauditGateResult ReauditGate::CheckBeforeLoad(const FStaleCheckEntry& Entry, c
 	return Result;
 }
 
-bool ReauditGate::RevalidateAfterLoad(const FReauditGateResult& Before, const FExternalChangeState& State, FString& OutReason)
+bool ReauditGate::RevalidateAfterLoad(const FReauditGateResult& Before, const FLoadCapture& Capture,
+	const FExternalChangeState& State, FString& OutReason)
 {
+	// A resident package the load relinked: its exports stayed, its file may
+	// not be theirs, and the load resolved imports through it.
+	for (const FName Relinked : Capture.RelinkedResidents)
+	{
+		OutReason = FString::Printf(TEXT("%s was relinked during the load"), *Relinked.ToString());
+		return false;
+	}
+
 	// End-loads fire inside the load's flush, so anything the load relinked or
 	// replaced is already recorded.
 	for (const FReauditVerifiedResident& Verified : Before.Verified)

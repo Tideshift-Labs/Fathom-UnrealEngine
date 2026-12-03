@@ -299,6 +299,12 @@ bool FAuditLoadGuard::IsUnloadable(const FString& PackageName)
 	return UnloadablePackages.Contains(PackageName);
 }
 
+bool FAuditLoadGuard::HasUnloadablePackages()
+{
+	FScopeLock Lock(&GuardLock);
+	return UnloadablePackages.Num() > 0;
+}
+
 UObject* FAuditLoadGuard::TryLoadAuditableAsset(const FAssetData& AssetData, bool* bOutSkipped)
 {
 	const FString PackageName = AssetData.PackageName.ToString();

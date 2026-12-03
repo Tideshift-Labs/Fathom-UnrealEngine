@@ -3,6 +3,7 @@
 #include "FathomUELinkModule.h"
 #include "Audit/AuditExtensionRegistry.h"
 #include "Audit/AuditPackageRead.h"
+#include "Algo/AnyOf.h"
 #include "BehaviorTree/BehaviorTree.h"
 #include "BehaviorTree/BlackboardData.h"
 #include "Engine/Blueprint.h"
@@ -64,6 +65,25 @@ namespace
 		auto* Record = Map.Find(Package->GetFName());
 		return Record != nullptr && Record->Package.Get() == Package ? Record : nullptr;
 	}
+
+	/**
+	 * The linker reads FilePath. A linker without an extension-specified path
+	 * cannot be matched to a file, so it does not count.
+	 */
+	bool LinkerReadsFile(const FLinkerLoad* Linker, const FString& FilePath)
+	{
+		if (Linker == nullptr || FilePath.IsEmpty())
+		{
+			return false;
+		}
+		const FPackagePath& LinkerPath = Linker->GetPackagePath();
+		if (LinkerPath.IsEmpty() || LinkerPath.GetHeaderExtension() == EPackageExtension::Unspecified)
+		{
+			return false;
+		}
+		const FString LinkerFile = LinkerPath.GetLocalFullPath();
+		return !LinkerFile.IsEmpty() && FPaths::IsSamePath(LinkerFile, FilePath);
+	}
 }
 
 bool AuditIdentity::ClauseA(const FIdentityFacts& Facts)
@@ -98,8 +118,20 @@ bool AuditIdentity::ClauseC(const FIdentityFacts& Facts)
 		&& Facts.bOpenLoaderLocksFile
 		&& Facts.CurrentLinker != nullptr
 		&& Facts.CurrentLinker == Facts.Record->Linker
+		&& Facts.bCurrentLinkerMatchesFile
 		&& Facts.bCurrentLinkerHasLoader
 		&& Facts.Record->SavedHash == Facts.InMemorySavedHash;
+}
+
+bool AuditIdentity::DiskProvesChange(const FIdentityFacts& Facts)
+{
+	// A different saved hash means the file was saved again since the
+	// resident copy was loaded, whichever kind of hash each one is.
+	return Facts.Record != nullptr
+		&& Facts.DiskSummary != nullptr
+		&& Facts.DiskSummary->bValid
+		&& !Facts.Record->SavedHash.IsZero()
+		&& Facts.DiskSummary->SavedHash != Facts.Record->SavedHash;
 }
 
 AuditIdentity::EVerdict AuditIdentity::Evaluate(const FIdentityFacts& Facts, bool bDependency)
@@ -107,6 +139,11 @@ AuditIdentity::EVerdict AuditIdentity::Evaluate(const FIdentityFacts& Facts, boo
 	if (Facts.Record == nullptr)
 	{
 		return EVerdict::Unverifiable;
+	}
+	// Evidence on disk wins over any clause's premise.
+	if (DiskProvesChange(Facts))
+	{
+		return EVerdict::Changed;
 	}
 
 	// (a) and (b) compare recorded values, so a relink that differed, which
@@ -133,12 +170,7 @@ AuditIdentity::EVerdict AuditIdentity::Evaluate(const FIdentityFacts& Facts, boo
 		return EVerdict::NeedsSummary;
 	}
 
-	// A different saved hash means the file was saved again since the
-	// resident copy was loaded, whichever kind of hash each one is.
-	const bool bDiskDiffers = Facts.DiskSummary->bValid
-		&& !Facts.Record->SavedHash.IsZero()
-		&& Facts.DiskSummary->SavedHash != Facts.Record->SavedHash;
-	return bDiskDiffers ? EVerdict::Changed : EVerdict::Unverifiable;
+	return EVerdict::Unverifiable;
 }
 
 bool AuditIdentity::OpenLoaderLocksFile()
@@ -246,12 +278,12 @@ bool FExternalChangeState::IsWitnessClass(const UClass* Class) const
 
 UObject* FExternalChangeState::FindWitnessAsset(const UPackage* Package) const
 {
-	if (Package == nullptr)
+	if (!IsValid(Package))
 	{
 		return nullptr;
 	}
 	UObject* Primary = Package->FindAssetInPackage();
-	return Primary != nullptr && IsWitnessClass(Primary->GetClass()) ? Primary : nullptr;
+	return IsValid(Primary) && IsWitnessClass(Primary->GetClass()) ? Primary : nullptr;
 }
 
 void FExternalChangeState::TakeSnapshot()
@@ -260,19 +292,78 @@ void FExternalChangeState::TakeSnapshot()
 	for (TObjectIterator<UPackage> It; It; ++It)
 	{
 		UPackage* Package = *It;
-		if (FindWitnessAsset(Package) == nullptr)
+		// Never end-loaded: created in memory, or still loading. Its first
+		// end-load makes a fresh witness instead.
+		if (!Package->GetHasBeenEndLoaded() || FindWitnessAsset(Package) == nullptr)
 		{
 			continue;
 		}
-		RecordSnapshot(Package, FAuditFileStat::Read(AuditIdentity::GetPackageFilePath(Package)),
-			Package->GetSavedHash(), FLinkerLoad::FindExistingLinkerForPackage(Package));
+		RecordSnapshot(Package, Package->GetSavedHash(), FLinkerLoad::FindExistingLinkerForPackage(Package));
 	}
+
+	// The extension classes registered so far are covered.
+	SnapshottedExtensionGeneration = FAuditExtensionRegistry::Get().GetGeneration();
+	for (const FAuditExtensionRegistry::FExtension& Ext : FAuditExtensionRegistry::Get().GetExtensions())
+	{
+		SnapshottedExtensionClasses.Append(Ext.WitnessClasses);
+	}
+
 	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Recorded %d resident package(s) as the pre-init snapshot in %.3fs"),
 		Snapshot.Num(), FPlatformTime::Seconds() - StartTime);
 }
 
+void FExternalChangeState::SnapshotLateExtensionClasses(TConstArrayView<UPackage*> Exclude)
+{
+	const FAuditExtensionRegistry& Registry = FAuditExtensionRegistry::Get();
+	if (!bIncludeExtensionClasses || Registry.GetGeneration() == SnapshottedExtensionGeneration)
+	{
+		return;
+	}
+	SnapshottedExtensionGeneration = Registry.GetGeneration();
+
+	TArray<const UClass*> NewClasses;
+	for (const FAuditExtensionRegistry::FExtension& Ext : Registry.GetExtensions())
+	{
+		for (const UClass* Class : Ext.WitnessClasses)
+		{
+			bool bAlreadyCovered = false;
+			SnapshottedExtensionClasses.Add(Class, &bAlreadyCovered);
+			if (!bAlreadyCovered)
+			{
+				NewClasses.Add(Class);
+			}
+		}
+	}
+	if (NewClasses.IsEmpty())
+	{
+		return;
+	}
+
+	// Their packages ended loading while the class was not witnessed. They are
+	// recorded as the snapshot would have recorded them; the window between
+	// Initialize and the registration joins the pre-init residual.
+	int32 Added = 0;
+	for (TObjectIterator<UPackage> It; It; ++It)
+	{
+		UPackage* Package = *It;
+		if (!Package->GetHasBeenEndLoaded() || Exclude.Contains(Package) || FindRecord(Package).Record != nullptr)
+		{
+			continue;
+		}
+		const UObject* Primary = IsValid(Package) ? Package->FindAssetInPackage() : nullptr;
+		if (!IsValid(Primary) || !Algo::AnyOf(NewClasses, [Primary](const UClass* Class) { return Primary->IsA(Class); }))
+		{
+			continue;
+		}
+		RecordSnapshot(Package, Package->GetSavedHash(), FLinkerLoad::FindExistingLinkerForPackage(Package));
+		++Added;
+	}
+	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Recorded %d resident package(s) of newly registered witness classes"), Added);
+}
+
 void FExternalChangeState::HandleEndLoad(TConstArrayView<UPackage*> Packages)
 {
+	SnapshotLateExtensionClasses(Packages);
 	for (UPackage* Package : Packages)
 	{
 		if (FindWitnessAsset(Package) == nullptr)
@@ -290,15 +381,23 @@ void FExternalChangeState::HandleLoadedPathSave(UPackage* Package, const FString
 	{
 		return;
 	}
-	RecordLoadedPathSave(Package, FAuditFileStat::Read(FPaths::ConvertRelativePathToFull(FileName)),
-		Package->GetSavedHash(), FLinkerLoad::FindExistingLinkerForPackage(Package));
+	// IsUpdatingLoadedPath only needs a mounted target, and ResetLoadersForSave
+	// keeps a linker whose path differs, so a linker can survive a save to
+	// another file. It then vouches for nothing about the saved one.
+	const FString SavedFile = FPaths::ConvertRelativePathToFull(FileName);
+	const FLinkerLoad* Linker = FLinkerLoad::FindExistingLinkerForPackage(Package);
+	if (!LinkerReadsFile(Linker, SavedFile))
+	{
+		Linker = nullptr;
+	}
+	RecordLoadedPathSave(Package, FAuditFileStat::Read(SavedFile), Package->GetSavedHash(), Linker);
 }
 
-void FExternalChangeState::RecordSnapshot(UPackage* Package, const TOptional<FAuditFileStat>& Stat, const FIoHash& SavedHash, const FLinkerLoad* Linker)
+void FExternalChangeState::RecordSnapshot(UPackage* Package, const FIoHash& SavedHash, const FLinkerLoad* Linker)
 {
 	if (Package != nullptr)
 	{
-		Snapshot.Add(Package->GetFName(), MakeRecord(Package, Stat, SavedHash, Linker));
+		Snapshot.Add(Package->GetFName(), MakeRecord(Package, TOptional<FAuditFileStat>(), SavedHash, Linker));
 	}
 }
 
@@ -320,6 +419,7 @@ void FExternalChangeState::RecordEndLoad(UPackage* Package, const TOptional<FAud
 		if (StatMatches(Witness->Stat, Stat) && Witness->SavedHash == SavedHash)
 		{
 			Witness->Linker = Linker;
+			++NumBenignRelinks;
 		}
 		else if (!Witness->bRelinked)
 		{
@@ -327,14 +427,22 @@ void FExternalChangeState::RecordEndLoad(UPackage* Package, const TOptional<FAud
 			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: %s was relinked to a file that may differ; its resident copy is unverifiable"),
 				*Package->GetName());
 		}
+		if (bCapturing && Witness->bRelinked)
+		{
+			CapturedRelinked.Add(Package->GetFName());
+		}
 		return;
 	}
 
-	// Ended loading again after Initialize: relinked, and its snapshot stat says
-	// nothing about the file its exports came from.
+	// Ended loading again after Initialize: relinked, and nothing recorded
+	// says which file its exports came from.
 	if (FLoadWitness* SnapshotRecord = FindLive(Snapshot, Package))
 	{
 		SnapshotRecord->bRelinked = true;
+		if (bCapturing)
+		{
+			CapturedRelinked.Add(Package->GetFName());
+		}
 		return;
 	}
 
@@ -385,7 +493,7 @@ FWitnessLookup FExternalChangeState::FindRecord(const UPackage* Package) const
 	return Lookup;
 }
 
-FIdentityFacts FExternalChangeState::MakeFacts(UPackage* Package, const TOptional<FAuditFileStat>& CurrentStat,
+FIdentityFacts FExternalChangeState::MakeFacts(UPackage* Package, const FString& FilePath, const TOptional<FAuditFileStat>& CurrentStat,
 	const FAuditPackageSummary* DiskSummary, bool bOpenLoaderLocksFile) const
 {
 	FIdentityFacts Facts;
@@ -401,6 +509,7 @@ FIdentityFacts FExternalChangeState::MakeFacts(UPackage* Package, const TOptiona
 		const FLinkerLoad* Linker = FLinkerLoad::FindExistingLinkerForPackage(Package);
 		Facts.CurrentLinker = Linker;
 		Facts.bCurrentLinkerHasLoader = Linker != nullptr && Linker->HasLoader();
+		Facts.bCurrentLinkerMatchesFile = LinkerReadsFile(Linker, FilePath);
 	}
 	return Facts;
 }
@@ -410,18 +519,17 @@ void FExternalChangeState::BeginCapture()
 	ensureMsgf(!bCapturing, TEXT("Fathom: nested end-load capture"));
 	bCapturing = true;
 	Captured.Reset();
+	CapturedRelinked.Reset();
 }
 
-TArray<TWeakObjectPtr<UPackage>> FExternalChangeState::EndCapture()
+FLoadCapture FExternalChangeState::EndCapture()
 {
 	bCapturing = false;
-	TArray<TWeakObjectPtr<UPackage>> Result;
-	Result.Reserve(Captured.Num());
-	for (const TWeakObjectPtr<UPackage>& Package : Captured)
-	{
-		Result.AddUnique(Package);
-	}
+	FLoadCapture Result;
+	Result.Packages = Captured.Array();
+	Result.RelinkedResidents = MoveTemp(CapturedRelinked);
 	Captured.Reset();
+	CapturedRelinked.Reset();
 	return Result;
 }
 

@@ -75,6 +75,9 @@ struct FATHOMUELINK_API FAuditLoadGuard
 	/** True if the package must not be loaded. */
 	static bool IsUnloadable(const FString& PackageName);
 
+	/** False when no package is unloadable, so callers can skip per-package checks. */
+	static bool HasUnloadablePackages();
+
 	/**
 	 * The single choke point for audit loads. Returns null (without loading) for
 	 * quarantined or tainted packages, and writes a crash breadcrumb around the

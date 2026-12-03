@@ -23,7 +23,6 @@
 #include "UObject/Linker.h"
 #include "UObject/LinkerLoad.h"
 #include "UObject/UObjectGlobals.h"
-#include "Misc/ScopeExit.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstance.h"
 #include "Materials/MaterialInstanceConstant.h"
@@ -545,6 +544,11 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 			WalkCache->Reset();
 		}
 		bOpenLoaderLocksFile = AuditIdentity::OpenLoaderLocksFile();
+		// An optional module may have registered witness classes since the last end-load.
+		if (ExternalChange.IsValid())
+		{
+			ExternalChange->SnapshotLateExtensionClasses();
+		}
 
 		IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 
@@ -584,6 +588,9 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		StaleSkippedCount = 0;
 		StaleDeferredCount = 0;
 		StaleRetryCount = 0;
+		RunDeferredPackages.Reset();
+		RunRetriedPackages.Reset();
+		BenignRelinksAtRunStart = ExternalChange.IsValid() ? ExternalChange->GetNumBenignRelinks() : 0;
 		AssetsSinceGC = 0;
 		TickFrameCounter = 0;
 
@@ -658,16 +665,40 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 	{
 		EndProgressNotification();
 
+		// PR3b, once for the whole run, cancelled or not.
+		ReleaseRunLoaders();
+
 		const double Elapsed = FPlatformTime::Seconds() - StaleCheckStartTime;
+		const int32 BenignRelinks = ExternalChange.IsValid() ? ExternalChange->GetNumBenignRelinks() - BenignRelinksAtRunStart : 0;
 		UE_LOG(LogFathomUELink, Display,
-			TEXT("Fathom: Stale check complete: %d scanned, %d queued for re-audit, %d skipped, %d deferred, %d to retry, %d failed in %.2fs"),
-			ScannedCount, StaleReAuditedCount, StaleSkippedCount, StaleDeferredCount, StaleRetryCount, StaleFailedCount, Elapsed);
+			TEXT("Fathom: Stale check complete: %d scanned, %d queued for re-audit, %d skipped, %d deferred, %d to retry, %d failed in %.2fs (%d benign relink(s))"),
+			ScannedCount, StaleReAuditedCount, StaleSkippedCount, StaleDeferredCount, StaleRetryCount, StaleFailedCount, Elapsed, BenignRelinks);
 		if (StaleDeferredCount > 0)
 		{
 			UE_LOG(LogFathomUELink, Display,
-				TEXT("Fathom: %d asset(s) are loaded with content that changed on disk or cannot be verified; their audits stay stale until they are reloaded or saved."),
+				TEXT("Fathom: %d asset(s) are loaded with content that changed on disk or cannot be verified; their audits stay stale for now. Saving an asset refreshes its audit."),
 				StaleDeferredCount);
 		}
+		const auto LogPackageList = [](const TCHAR* What, const TArray<FName>& Packages)
+		{
+			constexpr int32 MaxListed = 10;
+			if (Packages.IsEmpty())
+			{
+				return;
+			}
+			TStringBuilder<512> List;
+			for (int32 Index = 0; Index < FMath::Min(Packages.Num(), MaxListed); ++Index)
+			{
+				List << (Index > 0 ? TEXT(", ") : TEXT("")) << Packages[Index];
+			}
+			if (Packages.Num() > MaxListed)
+			{
+				List.Appendf(TEXT(" and %d more"), Packages.Num() - MaxListed);
+			}
+			UE_LOG(LogFathomUELink, Log, TEXT("Fathom: %s: %s"), What, List.ToString());
+		};
+		LogPackageList(TEXT("Deferred"), RunDeferredPackages);
+		LogPackageList(TEXT("Left to retry"), RunRetriedPackages);
 
 		if (!bRunCancelled)
 		{
@@ -985,6 +1016,7 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 		// file's hash. It stays stale until the package is reloaded or saved.
 		ExternalChange->RecordDeferral(PackageFName, Gate.Deferral);
 		++StaleDeferredCount;
+		RunDeferredPackages.Add(PackageFName);
 		UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: deferred(%s, %s)"),
 			*PackageName, LexToString(Gate.Deferral.Reason), *Gate.Deferral.BlockingPackage.ToString());
 		return;
@@ -1004,15 +1036,12 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	bool bSkipped = false;
 	ExternalChange->BeginCapture();
 	UObject* const Loaded = FAuditLoadGuard::TryLoadAuditableAsset(Entry.Asset, &bSkipped);
-	TArray<TWeakObjectPtr<UPackage>> Captured = ExternalChange->EndCapture();
+	const FLoadCapture Capture = ExternalChange->EndCapture();
 	const TOptional<FAuditFileStat> PostStat = FAuditFileStat::Read(Entry.SourcePath);
 
-	// PR3b: whatever happens below, release the files this load opened, after
-	// the gather.
-	ON_SCOPE_EXIT
-	{
-		QueueLoaderReset(MoveTemp(Captured));
-	};
+	// PR3b: whatever happens below, the files this load opened are released
+	// with the rest of the run's.
+	PendingLoaderResets.Append(Capture.Packages);
 
 	if (bSkipped)
 	{
@@ -1029,7 +1058,7 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	// A file that moved during its own load leaves memory unverifiable: the
 	// witness the load recorded may describe another revision.
 	UPackage* const LoadedPackage = Loaded->GetPackage();
-	const bool bLoadedNow = Captured.Contains(TWeakObjectPtr<UPackage>(LoadedPackage));
+	const bool bLoadedNow = Capture.Packages.Contains(TWeakObjectPtr<UPackage>(LoadedPackage));
 	const FWitnessLookup LoadedRecord = ExternalChange->FindRecord(LoadedPackage);
 	const bool bWitnessMatchesFile = LoadedRecord.Record != nullptr && LoadedRecord.Record->Stat == *PreStat;
 	if (PostStat != PreStat || (bLoadedNow && !bWitnessMatchesFile))
@@ -1045,7 +1074,7 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	// 6. End-loads fire inside the load's flush, so a dependency the load
 	// relinked or that changed meanwhile is visible now.
 	FString RevalidateReason;
-	if (!ReauditGate::RevalidateAfterLoad(Gate, *ExternalChange, RevalidateReason))
+	if (!ReauditGate::RevalidateAfterLoad(Gate, Capture, *ExternalChange, RevalidateReason))
 	{
 		NoteRetry(PackageFName, RevalidateReason);
 		return;
@@ -1077,17 +1106,13 @@ void UBlueprintAuditSubsystem::NoteRetry(FName Package, const FString& Reason)
 {
 	const int32 Count = ExternalChange.IsValid() ? ExternalChange->NoteRetry(Package) : 1;
 	++StaleRetryCount;
+	RunRetriedPackages.Add(Package);
 	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Re-audit of %s left for a later run: %s"), *Package.ToString(), *Reason);
 	UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: retry(%d)"), *Package.ToString(), Count);
 }
 
-void UBlueprintAuditSubsystem::QueueLoaderReset(TArray<TWeakObjectPtr<UPackage>>&& Packages)
+void UBlueprintAuditSubsystem::ReleaseRunLoaders()
 {
-	if (Packages.IsEmpty())
-	{
-		return;
-	}
-	PendingLoaderResets.Append(MoveTemp(Packages));
 	if (TryResetPendingLoaders() || LoaderResetTickerHandle.IsValid())
 	{
 		return;
@@ -1120,12 +1145,13 @@ bool UBlueprintAuditSubsystem::TryResetPendingLoaders()
 	// witnessed types, which carry none worth mentioning, are released. Checked
 	// now, not at capture, since a package can be unloaded or reset meanwhile.
 	TArray<UObject*> ToReset;
+	ToReset.Reserve(PendingLoaderResets.Num());
 	for (const TWeakObjectPtr<UPackage>& Weak : PendingLoaderResets)
 	{
 		UPackage* const Package = Weak.Get();
 		if (Package != nullptr && ExternalChange.IsValid() && ExternalChange->QualifiesForLoaderReset(Package))
 		{
-			ToReset.AddUnique(Package);
+			ToReset.Add(Package);
 		}
 	}
 	PendingLoaderResets.Reset();
@@ -1202,6 +1228,10 @@ void UBlueprintAuditSubsystem::MaybeCollectGarbage()
 	// thread on whatever is still queued; going in with a drained queue keeps that
 	// block short. Verified identical in UE 5.5 through 5.8.
 	FAssetCompilingManager::Get().ProcessAsyncTasks();
+
+	// PR3b at the GC boundary too, so a long run does not hold its files to
+	// the end. Left for Done while async loading is in flight.
+	TryResetPendingLoaders();
 
 	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 

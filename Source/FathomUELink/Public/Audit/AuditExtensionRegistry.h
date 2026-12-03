@@ -103,6 +103,10 @@ struct FATHOMUELINK_API FAuditExtensionRegistry
 
 	const TArray<FExtension>& GetExtensions() const { return Extensions; }
 
+	/** Bumped by every RegisterExtension, so a consumer can tell new witness classes arrived. */
+	uint32 GetGeneration() const { return Generation; }
+
 private:
 	TArray<FExtension> Extensions;
+	uint32 Generation = 0;
 };

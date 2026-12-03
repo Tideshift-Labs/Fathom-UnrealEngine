@@ -19,6 +19,7 @@ void FAuditExtensionRegistry::RegisterExtension(FExtension&& Extension)
 
 	UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Registered audit extension '%s'"), *Extension.Name.ToString());
 	Extensions.Add(MoveTemp(Extension));
+	++Generation;
 }
 
 void FAuditExtensionRegistry::UnregisterExtension(FName Name)

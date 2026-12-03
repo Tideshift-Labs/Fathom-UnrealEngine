@@ -89,8 +89,25 @@ struct FIdentityFacts
 	const FLinkerLoad* CurrentLinker = nullptr;
 	bool bCurrentLinkerHasLoader = false;
 
+	/** The current linker reads the file being judged, not another path of the same package. */
+	bool bCurrentLinkerMatchesFile = false;
+
 	/** AuditIdentity::OpenLoaderLocksFile, evaluated by the caller. */
 	bool bOpenLoaderLocksFile = false;
+};
+
+/** What one load's end-loads touched. */
+struct FLoadCapture
+{
+	/** Witnessed packages that ended loading during the capture, once each. */
+	TArray<TWeakObjectPtr<UPackage>> Packages;
+
+	/**
+	 * Packages that already had a live record when they ended loading during
+	 * the capture, and whose record is relinked after it: resident content
+	 * the load may have read through, whether or not the walk knew about it.
+	 */
+	TSet<FName> RelinkedResidents;
 };
 
 /** The identity clauses of the re-audit gate. See "Identity of a resident package" in the plan. */
@@ -125,18 +142,22 @@ namespace AuditIdentity
 
 	/**
 	 * (c), the open loader: on a platform where an attached loader blocks
-	 * external writes, the current linker is the recorded one and still has its
-	 * loader, and the recorded saved hash equals the in-memory one (which every
-	 * linker creation re-stamps, so a reused pointer or a linker created without
-	 * an end-load fails it).
+	 * external writes, the current linker is the recorded one, reads the file
+	 * being judged and still has its loader, and the recorded saved hash equals
+	 * the in-memory one (which every linker creation re-stamps, so a reused
+	 * pointer or a linker created without an end-load fails it).
 	 */
 	bool ClauseC(const FIdentityFacts& Facts);
 
+	/** A read disk summary is valid and its saved hash differs from the non-zero recorded one. */
+	bool DiskProvesChange(const FIdentityFacts& Facts);
+
 	/**
-	 * Accept if the record exists, is not relinked, and any clause holds.
-	 * Otherwise Changed if the disk summary proves a difference, else
-	 * Unverifiable; NeedsSummary when the answer depends on an unread summary.
-	 * Dirty packages are the caller's business.
+	 * Changed whenever a read summary proves a difference, before any clause:
+	 * disk evidence beats (c)'s premise. Otherwise accept if the record exists,
+	 * is not relinked, and any clause holds; else Unverifiable, or NeedsSummary
+	 * when the answer depends on an unread summary. Dirty packages are the
+	 * caller's business.
 	 */
 	EVerdict Evaluate(const FIdentityFacts& Facts, bool bDependency);
 
@@ -174,22 +195,40 @@ public:
 
 	bool IsWitnessClass(const UClass* Class) const;
 
-	/** The package's primary asset (FindAssetInPackage) if its class is in the witness class set, else null. */
+	/**
+	 * The package's primary asset (FindAssetInPackage) if its class is in the
+	 * witness class set, else null. A garbage package or asset is not resident.
+	 */
 	UObject* FindWitnessAsset(const UPackage* Package) const;
 
-	/** Record every resident package in the witness class set as the pre-init snapshot. Call once, from Initialize. */
+	/**
+	 * Record every resident, end-loaded package in the witness class set as
+	 * the pre-init snapshot. Call once, from Initialize.
+	 */
 	void TakeSnapshot();
+
+	/**
+	 * Snapshot resident packages of extension witness classes registered since
+	 * the last call (optional modules can load after Initialize). Packages in
+	 * Exclude, the end-load being handled, are left to it. Cheap when nothing
+	 * was registered.
+	 */
+	void SnapshotLateExtensionClasses(TConstArrayView<UPackage*> Exclude = {});
 
 	/** OnEndLoadPackage: record or update a witness for each package in the witness class set. */
 	void HandleEndLoad(TConstArrayView<UPackage*> Packages);
 
-	/** A save that updated the package's loaded path: refresh its witness. FileName is the saved file. */
+	/**
+	 * A save that updated the package's loaded path: refresh its witness.
+	 * FileName is the saved file. A linker that reads another path is not
+	 * recorded, since it says nothing about this file.
+	 */
 	void HandleLoadedPathSave(UPackage* Package, const FString& FileName);
 
 	//~ The rules, with the facts passed in so tests can drive them.
 
-	/** A pre-init resident package. */
-	void RecordSnapshot(UPackage* Package, const TOptional<FAuditFileStat>& Stat, const FIoHash& SavedHash, const FLinkerLoad* Linker);
+	/** A pre-init resident package. No stat: nothing compares a snapshot's stat. */
+	void RecordSnapshot(UPackage* Package, const FIoHash& SavedHash, const FLinkerLoad* Linker);
 
 	/**
 	 * An end-load. For a package with a witness: the same saved hash and stat
@@ -208,16 +247,19 @@ public:
 	/** The witness for this exact UPackage, else its snapshot entry, else nothing. */
 	FWitnessLookup FindRecord(const UPackage* Package) const;
 
-	/** The facts the identity clauses need for a resident package, from its record and its current state. */
-	FIdentityFacts MakeFacts(UPackage* Package, const TOptional<FAuditFileStat>& CurrentStat,
+	/**
+	 * The facts the identity clauses need for a resident package, from its
+	 * record and its current state. FilePath is the file being judged.
+	 */
+	FIdentityFacts MakeFacts(UPackage* Package, const FString& FilePath, const TOptional<FAuditFileStat>& CurrentStat,
 		const FAuditPackageSummary* DiskSummary, bool bOpenLoaderLocksFile) const;
 
 	//~ End-load capture around Fathom's own loads, for the re-validation and PR3b's loader reset.
 
 	void BeginCapture();
 
-	/** Stop capturing and return the witnessed packages that ended loading since BeginCapture, once each. */
-	TArray<TWeakObjectPtr<UPackage>> EndCapture();
+	/** Stop capturing and return what the end-loads since BeginCapture touched. */
+	FLoadCapture EndCapture();
 
 	/**
 	 * PR3b's allowlist: the package has a linker, is fully loaded, and its
@@ -241,9 +283,18 @@ public:
 	int32 NumWitnesses() const { return Witnesses.Num(); }
 	int32 NumSnapshotRecords() const { return Snapshot.Num(); }
 
+	/** End-loads of a witnessed package from the same file: relinks after a loader reset. For Step 0. */
+	int32 GetNumBenignRelinks() const { return NumBenignRelinks; }
+
 private:
 	TArray<const UClass*> WitnessClasses;
 	bool bIncludeExtensionClasses = true;
+
+	/** Extension witness classes already covered by a snapshot. */
+	TSet<const UClass*> SnapshottedExtensionClasses;
+	uint32 SnapshottedExtensionGeneration = 0;
+
+	int32 NumBenignRelinks = 0;
 
 	/** Post-init witnesses. Keyed by name; a record whose UPackage is gone is ignored and replaced. */
 	TMap<FName, FLoadWitness> Witnesses;
@@ -255,5 +306,6 @@ private:
 	TMap<FName, int32> RetryCounts;
 
 	bool bCapturing = false;
-	TArray<TWeakObjectPtr<UPackage>> Captured;
+	TSet<TWeakObjectPtr<UPackage>> Captured;
+	TSet<FName> CapturedRelinked;
 };

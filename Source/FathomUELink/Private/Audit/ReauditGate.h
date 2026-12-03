@@ -28,6 +28,13 @@ struct FReauditWalkCache
 	const TArray<FName>& GetRegistryHardDependencies(const IAssetRegistry& Registry, FName Package);
 
 	/**
+	 * Package's registry hard dependencies, transitively, without Package,
+	 * None and script packages. Entries share most of their closures, so each
+	 * is walked once per batch.
+	 */
+	const TArray<FName>& GetRegistryClosure(const IAssetRegistry& Registry, FName Package);
+
+	/**
 	 * The summary of Package's file at Path, if the file still has CurrentStat.
 	 * Read through the shared reader, statted on both sides because the read
 	 * returns no stat. Returns false if the file moved during the read, or its
@@ -42,6 +49,7 @@ struct FReauditWalkCache
 
 private:
 	TMap<FName, TArray<FName>> RegistryHardDependencies;
+	TMap<FName, TArray<FName>> RegistryClosures;
 	TMap<FName, FCachedSummary> Summaries;
 };
 
@@ -106,7 +114,10 @@ struct FReauditGateInputs
 	/** AuditIdentity::OpenLoaderLocksFile, evaluated once per batch by the caller. */
 	bool bOpenLoaderLocksFile = false;
 
-	/** Packages that must not be loaded. Defaults to FAuditLoadGuard::IsUnloadable. */
+	/**
+	 * Packages that must not be loaded. Defaults to FAuditLoadGuard::IsUnloadable,
+	 * skipped entirely while the guard has none.
+	 */
 	TFunction<bool(FName)> IsUnloadable;
 };
 
@@ -120,6 +131,9 @@ namespace ReauditGate
 	 * 2-3. if the entry is resident, its identity, else defer;
 	 * 4. the dependency walk: the load guard over the whole closure, then the
 	 *    identity of every resident closure package in the witness class set.
+	 * Garbage packages and assets count as not resident. A resident witnessed
+	 * dependency with no file path (an unmounted root) cannot be compared with
+	 * anything, so it defers as unverifiable instead of retrying forever.
 	 * Game thread.
 	 */
 	FReauditGateResult CheckBeforeLoad(const FStaleCheckEntry& Entry, const FReauditGateInputs& Inputs);
@@ -136,7 +150,10 @@ namespace ReauditGate
 	/**
 	 * Step 6, after the load and before the gather: false, with a reason, if a
 	 * package verified before the load was replaced, relinked, lost or changed
-	 * its record kind, or changed stat during the load.
+	 * its record kind, or changed stat during the load; or if the load relinked
+	 * any resident package (Capture.RelinkedResidents), verified or not, since
+	 * the load may have read through it where the walk did not look.
 	 */
-	bool RevalidateAfterLoad(const FReauditGateResult& Before, const FExternalChangeState& State, FString& OutReason);
+	bool RevalidateAfterLoad(const FReauditGateResult& Before, const FLoadCapture& Capture,
+		const FExternalChangeState& State, FString& OutReason);
 }
