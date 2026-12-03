@@ -12,6 +12,7 @@ Unreal Engine keeps much of its project data in binary formats (`.uasset`) that 
 - **Asset Reference Server**: HTTP API for querying asset dependencies, referencers, fuzzy search, and metadata (ports 19900-19910)
 - **On-Save Hooks**: Automatically re-audits Blueprints when saved, and cleans up audit files when assets are deleted or renamed
 - **Startup Stale Check**: Background state machine detects and re-audits stale Blueprints on editor launch without freezing the UI
+- **External Change Re-Audit**: Re-audits assets changed on disk while the editor runs (for example by a source control sync); `Fathom.Reaudit` re-checks everything
 - **Commandlet Support**: Run audits headless from the command line for CI/automation
 - **Staleness Detection**: MD5 hashes of `.uasset` files detect when audit data is out of date
 
@@ -56,6 +57,20 @@ The `v<N>` segment is the audit schema version (`FAuditFileUtils::AuditSchemaVer
 ### On-Save (Automatic)
 
 When the editor is running, the `UBlueprintAuditSubsystem` automatically re-audits Blueprints when they are saved.
+
+### External Changes (Automatic)
+
+Assets that change on disk while the editor runs, for example after a source control sync or a branch switch, are re-audited in the background. Fathom waits until the asset registry has reported no changes for 3 seconds (at most 2 minutes) before hashing the changed files, and starts loading only once no change has arrived for 3 seconds (at most 5 minutes), so a sync in progress is not read half-written. A file Fathom saved itself is hashed and skipped without loading. An asset that is loaded in the editor and whose file changed underneath it is not audited from memory; its audit stays stale until the asset is reloaded or saved.
+
+When an asset is deleted or renamed outside the editor, its audit is removed once its source file is gone, or once the file is a redirector. A file that fails to read or load is retried with the next batch and set aside after 5 attempts; any later change to it, or `Fathom.Reaudit`, tries again.
+
+Console commands and variables:
+
+| Name | What it does |
+|---|---|
+| `Fathom.Reaudit` | Re-checks every audited asset against its file on disk, as at editor startup, and re-audits the changed ones. Also retries assets set aside after repeated failures. Use it when the editor missed a change, such as with the registry's directory watcher disabled. |
+| `Fathom.CancelAudit` | Stops the current audit (startup, re-audit, or a batch of external changes) and drops queued changes, keeping queued removals. Unprocessed assets are re-checked on the next launch or by `Fathom.Reaudit`. |
+| `Fathom.Audit.WatchExternalChanges` | `1` (default) re-audits external changes automatically. `0` turns the trigger off: changes are not queued and a removed asset's audit is deleted at once. `Fathom.Reaudit` still works, and loaded assets are still protected. |
 
 ### Audit Output
 
