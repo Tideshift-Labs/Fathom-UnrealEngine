@@ -60,7 +60,11 @@ When the editor is running, the `UBlueprintAuditSubsystem` automatically re-audi
 
 ### External Changes (Automatic)
 
-Assets that change on disk while the editor runs, for example after a source control sync or a branch switch, are re-audited in the background. Fathom waits until the asset registry has reported no changes for 3 seconds (at most 2 minutes) before hashing the changed files, and starts loading only once no change has arrived for 3 seconds (at most 5 minutes), so a sync in progress is not read half-written. A file saved in the editor is hashed and skipped without loading. An asset that is loaded in the editor and whose file changed underneath it is not audited from memory; its audit stays stale until the asset is reloaded or saved.
+Assets that change on disk while the editor runs, for example after a source control sync or a branch switch, are re-audited in the background. Fathom waits until the asset registry has reported no changes for 3 seconds (at most 2 minutes) before hashing the changed files, and starts loading only once no change has arrived for 3 seconds (at most 5 minutes), so a sync in progress is not read half-written. A file saved in the editor is hashed and skipped without loading.
+
+An asset that is loaded in the editor and whose file changed underneath it (or whose loaded copy Fathom cannot match to the file) is not audited from memory, and neither is anything that depends on it: auditing then would stamp the old content with the new file's hash. A notification instead reads "Fathom: N assets are loaded with content that changed on disk or cannot be verified." Its **Reload** button reloads those assets from disk, after which their audits, and those of the assets waiting on them, are re-checked. Only assets without unsaved changes are offered, and only if their file on disk is safe to load; audits waiting on unsaved changes are counted separately. Saving such an asset instead of reloading it overwrites the revision on disk with the loaded copy. **Dismiss** hides the notification until another asset needs a reload. The notification works with `Fathom.Audit.WatchExternalChanges 0` too.
+
+After an update that changes how audits are written, the first startup re-audits every asset once, including those whose audit looks fresh, so audits written by earlier versions with the wrong content correct themselves. The pass is recorded in `Saved/Fathom/writer-revision.txt` once it finishes uncancelled. Assets it could not audit (waiting on a reload, unsaved, skipped as unsafe to load, or failing) are listed in `Saved/Fathom/forced-reaudit-pending.txt` and re-audited in full by later runs until each succeeds. A cancelled pass runs again at the next launch.
 
 When an asset is deleted or renamed outside the editor, its audit is removed once its source file is gone, or once the file is a redirector. A file that fails to read or load is retried with the next batch and set aside after 5 attempts; any later change to it, or `Fathom.Reaudit`, tries again.
 
@@ -70,7 +74,7 @@ Console commands and variables:
 |---|---|
 | `Fathom.Reaudit` | Re-checks every audited asset against its file on disk, as at editor startup, and re-audits the changed ones. Also retries assets set aside after repeated failures. Use it when the editor missed a change, such as with the registry's directory watcher disabled. |
 | `Fathom.CancelAudit` | Stops the current audit (startup, re-audit, or a batch of external changes) and drops queued changes, keeping queued removals. Unprocessed assets are re-checked on the next launch or by `Fathom.Reaudit`. |
-| `Fathom.Audit.WatchExternalChanges` | `1` (default) re-audits external changes automatically. `0` turns the trigger off: changes are not queued and a removed asset's audit is deleted at once. `Fathom.Reaudit` still works, and loaded assets are still protected. |
+| `Fathom.Audit.WatchExternalChanges` | `1` (default) re-audits external changes automatically. `0` turns the trigger off: changes are not queued and a removed asset's audit is deleted at once. `Fathom.Reaudit` still works, loaded assets are still protected, and the reload notification still appears. |
 
 ### Audit Output
 
