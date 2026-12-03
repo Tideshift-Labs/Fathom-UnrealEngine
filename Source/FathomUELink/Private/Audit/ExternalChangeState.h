@@ -276,6 +276,14 @@ public:
 
 	void RecordDeferral(FName Package, const FDeferral& Deferral);
 	void ClearDeferral(FName Package);
+
+	/**
+	 * Clear every deferral whose blocking package is in Blocking (a deferral
+	 * on itself included): that package was saved, reloaded or unloaded, so
+	 * the reason no longer holds. Returns the packages cleared.
+	 */
+	TArray<FName> ClearDeferralsBlockedBy(const TSet<FName>& Blocking);
+
 	const FDeferral* FindDeferral(FName Package) const;
 	const TMap<FName, FDeferral>& GetDeferrals() const { return Deferrals; }
 

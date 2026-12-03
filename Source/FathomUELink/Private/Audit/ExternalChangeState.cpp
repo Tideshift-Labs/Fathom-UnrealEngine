@@ -565,6 +565,25 @@ void FExternalChangeState::ClearDeferral(FName Package)
 	Deferrals.Remove(Package);
 }
 
+TArray<FName> FExternalChangeState::ClearDeferralsBlockedBy(const TSet<FName>& Blocking)
+{
+	TArray<FName> Cleared;
+	if (Blocking.IsEmpty())
+	{
+		return Cleared;
+	}
+	for (auto It = Deferrals.CreateIterator(); It; ++It)
+	{
+		const FName BlockingPackage = It->Value.BlockingPackage.IsNone() ? It->Key : It->Value.BlockingPackage;
+		if (Blocking.Contains(BlockingPackage))
+		{
+			Cleared.Add(It->Key);
+			It.RemoveCurrent();
+		}
+	}
+	return Cleared;
+}
+
 const FDeferral* FExternalChangeState::FindDeferral(FName Package) const
 {
 	return Deferrals.Find(Package);

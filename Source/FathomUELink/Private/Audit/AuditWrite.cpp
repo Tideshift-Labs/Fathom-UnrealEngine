@@ -404,9 +404,9 @@ void AuditWrite::SweepStaleTempFiles(const FString& Dir, FTimespan MaxAge)
 	int32 Deleted = 0;
 	for (const FString& Path : TempFiles)
 	{
-		// Only our own pattern: <name>.md.<pid>.<n>.tmp or <name>.json.<pid>.<n>.tmp.
+		// Only our own pattern: <name>.<md|json|txt>.<pid>.<n>.tmp.
 		const FString Name = FPaths::GetCleanFilename(Path);
-		if (!Name.Contains(TEXT(".md.")) && !Name.Contains(TEXT(".json.")))
+		if (!Name.Contains(TEXT(".md.")) && !Name.Contains(TEXT(".json.")) && !Name.Contains(TEXT(".txt.")))
 		{
 			continue;
 		}

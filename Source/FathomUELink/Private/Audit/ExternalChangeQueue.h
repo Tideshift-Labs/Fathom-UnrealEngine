@@ -113,6 +113,15 @@ public:
 	/** RequeueBlockedBy for every package in Blocking, in one pass over the deferrals. */
 	int32 RequeueBlockedBy(const TSet<FName>& Blocking, const TMap<FName, FDeferral>& Deferrals, double Now);
 
+	/**
+	 * Packages to re-check after a reload (see ReloadOffer::PackagesToRecheck):
+	 * un-parked, retries reset, and queued, as a change is. A reload the user
+	 * asked Fathom for (bExplicit) queues even when not watching; a reload
+	 * by anything else is a change like any other and does not. Returns how
+	 * many were queued.
+	 */
+	int32 OnPackagesReloaded(const TSet<FName>& Packages, double Now, bool bExplicit);
+
 	//~ Retries and parking.
 
 	/**

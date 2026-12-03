@@ -68,6 +68,28 @@ int32 FExternalChangeQueue::RequeueBlockedBy(const TSet<FName>& Blocking, const 
 	return Count;
 }
 
+int32 FExternalChangeQueue::OnPackagesReloaded(const TSet<FName>& Packages, double Now, bool bExplicit)
+{
+	if (!bWatching && !bExplicit)
+	{
+		return 0;
+	}
+	int32 Count = 0;
+	for (const FName Package : Packages)
+	{
+		if (Package.IsNone())
+		{
+			continue;
+		}
+		// The resident copy now matches the file: a new chance, as a change is.
+		Unpark(Package);
+		RetryCounts.Remove(Package);
+		AddPending(PendingChanged, Package, Now);
+		++Count;
+	}
+	return Count;
+}
+
 FRetryOutcome FExternalChangeQueue::NoteRetry(FName Package, double Now)
 {
 	FRetryOutcome Outcome;

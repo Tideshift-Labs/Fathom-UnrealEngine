@@ -101,6 +101,6 @@ namespace AuditWrite
 	/** Atomic but unverified replace, for callers with no context (commandlet, manifest, skip report). */
 	bool WriteAtomic(const FString& Content, const FString& OutputPath);
 
-	/** Delete leftover *.md.*.tmp and *.json.*.tmp files under Dir older than MaxAge. */
+	/** Delete leftover *.md.*.tmp, *.json.*.tmp and *.txt.*.tmp files under Dir older than MaxAge. */
 	void SweepStaleTempFiles(const FString& Dir, FTimespan MaxAge);
 }

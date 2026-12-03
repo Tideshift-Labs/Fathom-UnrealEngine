@@ -16,13 +16,19 @@
 
 class FExternalChangeQueue;
 class FExternalChangeState;
+class FForcedReaudit;
+class FPackageReloadedEvent;
 class IAssetRegistry;
 class IConsoleObject;
+class SNotificationItem;
 class UPackage;
+enum class EPackageReloadPhase : uint8;
 struct FAuditWriteState;
 struct FDiskPackageInfo;
 struct FEndLoadPackageContext;
 struct FReauditWalkCache;
+struct FReloadCandidateFacts;
+struct FReloadOffer;
 struct FStaleHashJob;
 
 /** State machine phases for the startup stale check. */
@@ -90,7 +96,7 @@ struct FStaleCheckEntry
 	 */
 	TSharedPtr<const FDiskPackageInfo> Disk;
 
-	/** Re-audit even when the stored hash matches. No run sets it yet (the forced re-audit will). */
+	/** Re-audit even when the stored hash matches, with the full read and the gate: the forced re-audit. */
 	bool bForce = false;
 
 	/** An entry for a registry asset, with its package, source and audit paths filled in. */
@@ -111,6 +117,14 @@ struct FStaleHashResult
 
 	/** Packages whose file could not be read or hashed: retried. */
 	TArray<FName> FailedReads;
+};
+
+/** A blocking package's file, read for the reload notification: is every asset in it safe to load. */
+struct FAuditReloadDiskCheck
+{
+	/** The stat the check belongs to; unset if the file could not be statted. */
+	TOptional<FAuditFileStat> Stat;
+	bool bLoadSafe = false;
 };
 
 /**
@@ -182,8 +196,60 @@ private:
 	 */
 	bool OnChangeTick(float DeltaTime);
 
-	/** The notification's Reload, run from OnChangeTick. A seam: nothing requests a reload yet. Returns true if it started one. */
+	/**
+	 * The notification's Reload, run from OnChangeTick with no run in
+	 * progress and the editor idle: UPackageTools::ReloadPackages on the
+	 * offer as it stands now, its loads joining PR3b's reset, then the
+	 * reloaded packages, their dependents and the deferrals they blocked
+	 * queued for a re-check. Never from the button itself: ReloadPackages
+	 * pumps Slate through its slow tasks, so the click would re-enter.
+	 * Returns true if it reloaded anything.
+	 */
 	bool TryProcessReloadRequest();
+
+	/** A package reload, by anything. Records only: PostPackageFixup names, settled at PostBatchPostGC. */
+	void OnPackageReloaded(EPackageReloadPhase Phase, FPackageReloadedEvent* Event);
+
+	/** Records only: OnChangeTick then re-checks the deferrals whose blocking package was unloaded. */
+	void OnPostGarbageCollect();
+
+	/** OnChangeTick: act on what the reload and GC hooks recorded. */
+	void ProcessResolutions(double Now);
+
+	/**
+	 * Reloaded packages now match their files: re-check them, their
+	 * dependents and the deferrals they blocked (see
+	 * FExternalChangeQueue::OnPackagesReloaded for bExplicit), and clear
+	 * those deferrals. Returns how many packages were queued.
+	 */
+	int32 ResolveReloadedPackages(const TSet<FName>& Reloaded, bool bExplicit);
+
+	/** The notification's view of one blocking package, with its disk check if it is cached for the file's current stat. */
+	FReloadCandidateFacts GetReloadCandidateFacts(FName Package) const;
+
+	/**
+	 * Read the blocking package's file (summary and registry data, as a
+	 * forced entry is read) and cache whether every asset in it is safe to
+	 * load, keyed by the stat. A Blueprint that is not also seeds the load
+	 * guard. Game thread; the read leaks in the engine once per (package, stat).
+	 */
+	void CheckReloadCandidateOnDisk(FName Package);
+
+	/** ReloadOffer::Compute on the deferrals, reading at most DiskReadBudget unread candidates first. */
+	FReloadOffer ComputeReloadOffer(int32 DiskReadBudget);
+
+	/**
+	 * Show, update in place, or dismiss the reload notification. At most once
+	 * per ReloadNotificationRefreshSeconds unless bForce, and only when the
+	 * text would change. Never without Slate.
+	 */
+	void RefreshReloadNotification(bool bForce);
+
+	/** Fade the reload notification out and forget it. */
+	void CloseReloadNotification(bool bResolved);
+
+	/** Mark full runs' entries, and incremental ones, for the forced re-audit. A full run first updates the pending set from its list. */
+	void ApplyForcedReaudit(TArray<FStaleCheckEntry>& Entries, bool bFullRun);
 
 	/** Fathom.Reaudit: re-check every audited asset in a full run, un-parking everything first. */
 	void RequestReaudit();
@@ -469,8 +535,49 @@ private:
 	/** Fathom.Reaudit was run; OnChangeTick starts the run once no other is in progress. */
 	bool bReauditRequested = false;
 
-	/** Set by the notification's Reload (a later stage); OnChangeTick runs it once no run is in progress. */
+	/** Set by the notification's Reload button; OnChangeTick runs it once no run is in progress and the editor is idle. */
 	bool bReloadRequested = false;
+
+	/** Set by the notification's Dismiss button; OnChangeTick closes it. */
+	bool bReloadDismissRequested = false;
+
+	/** Inside TryProcessReloadRequest's ReloadPackages: OnChangeTick does nothing, and reload events are Fathom's. */
+	bool bReloadInProgress = false;
+
+	/** Packages reloaded in the current reload batch (PostPackageFixup), not settled yet. */
+	TSet<FName> ReloadedInBatch;
+
+	/** Packages reloaded by anything but Fathom, settled (PostBatchPostGC), for OnChangeTick. */
+	TSet<FName> ReloadedSettled;
+
+	/** Packages Fathom's own Reload reloaded, settled. */
+	TSet<FName> ReloadedByFathom;
+
+	/** A garbage collection ran since OnChangeTick last looked: a blocking package may be gone. */
+	bool bGarbageCollected = false;
+
+	/** The reload notification, while shown. */
+	TWeakPtr<SNotificationItem> ReloadNotification;
+
+	/** What the notification shows, to update only on a change. */
+	TSharedPtr<FReloadOffer> ShownReloadOffer;
+
+	/** The offer's packages when the user dismissed it: shown again only for a package outside it. */
+	TSet<FName> DismissedReloadPackages;
+
+	/** The Reload button's tooltip, which names the packages. */
+	FText ReloadTooltip;
+
+	double LastReloadNotificationRefresh = 0.0;
+
+	/** Blocking packages' files read for the notification. See CheckReloadCandidateOnDisk. */
+	TMap<FName, FAuditReloadDiskCheck> ReloadDiskChecks;
+
+	/** The forced re-audit's marker and pending list. See FForcedReaudit. */
+	TSharedPtr<FForcedReaudit> ForcedReaudit;
+
+	/** Full runs: packages the load guard took out of the list, which the forced re-audit keeps pending. */
+	TSet<FName> RunLoadGuardSkipped;
 
 	/** FAuditLoadGuard::GetSkipSetVersion when the skip report and manifest were last written. */
 	uint32 WrittenSkipSetVersion = 0;
@@ -540,6 +647,12 @@ private:
 
 	/** OnChangeTick's period. */
 	static constexpr float ChangeTickSeconds = 0.5f;
+
+	/** The reload notification is recomputed at most this often. */
+	static constexpr double ReloadNotificationRefreshSeconds = 2.0;
+
+	/** Blocking packages read from disk per notification refresh, so a large sync does not hitch one frame. */
+	static constexpr int32 ReloadDiskReadsPerRefresh = 8;
 
 	/**
 	 * GC is count- AND time-gated. The count alone was fine when the bulk re-audit
