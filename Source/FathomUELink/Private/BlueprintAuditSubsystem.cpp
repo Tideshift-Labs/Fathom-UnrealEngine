@@ -1140,8 +1140,13 @@ void UBlueprintAuditSubsystem::DispatchWrite(FAuditWriteTask&& Task, const FStri
 
 			// Cheap early outs before serializing; WriteVerified checks both
 			// again under its lock.
-			if (Context.State->bShuttingDown || !Context.State->IsLatestGeneration(Context.Package, Context.Generation))
+			if (Context.State->bShuttingDown)
 			{
+				return;
+			}
+			if (!Context.State->IsLatestGeneration(Context.Package, Context.Generation))
+			{
+				UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Not writing %s: superseded by a newer audit"), *MovedTask.OutputPath);
 				return;
 			}
 
