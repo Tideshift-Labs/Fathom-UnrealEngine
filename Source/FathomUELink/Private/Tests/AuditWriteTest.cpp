@@ -448,9 +448,20 @@ bool FFathomAuditWriteLongPathTest::RunTest(const FString& Parameters)
 	const FString Root = MakeTestDir();
 	ON_SCOPE_EXIT { IFileManager::Get().DeleteDirectory(*Root, false, true); };
 	FString Dir = Root;
+	// Windows caps directories at 248 characters without the \\?\ prefix, which
+	// UE only adds past MAX_PATH, so no intermediate directory may end in that gap.
+	const FString Segment = TEXT("LongPathSegment_abcdefghijklmnopqrstuvwxyz");
 	while (Dir.Len() < MAX_PATH + 40)
 	{
-		Dir /= TEXT("LongPathSegment_abcdefghijklmnopqrstuvwxyz");
+		const int32 Next = Dir.Len() + 1 + Segment.Len();
+		if (Next >= MAX_PATH - 12 && Next <= MAX_PATH + 2)
+		{
+			Dir /= FString::ChrN(MAX_PATH + 3 - Dir.Len() - 1, TEXT('x'));
+		}
+		else
+		{
+			Dir /= Segment;
+		}
 	}
 	if (!TestTrue(TEXT("Long directory created"), IFileManager::Get().MakeDirectory(*Dir, true)))
 	{
