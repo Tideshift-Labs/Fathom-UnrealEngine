@@ -27,7 +27,6 @@ void FForcedReaudit::Load(const FString& InDir, int32 InRevision)
 	Revision = InRevision;
 	Pending.Reset();
 	bPendingChanged = false;
-	ResolvedSinceSave = 0;
 	LastFailedWriteTime.Reset();
 	bWarnedWriteFailure = false;
 
@@ -109,7 +108,6 @@ void FForcedReaudit::Resolve(FName Package)
 	if (Pending.Remove(Package) > 0)
 	{
 		bPendingChanged = true;
-		++ResolvedSinceSave;
 	}
 }
 
@@ -148,7 +146,7 @@ bool FForcedReaudit::SavePendingIfDue(double Now, bool bForce)
 	{
 		return false;
 	}
-	if (!bForce && bMarkerOwed && Now - LastSaveTime < InProgressSaveSeconds && ResolvedSinceSave < InProgressSaveEveryResolved)
+	if (!bForce && bMarkerOwed && Now - LastSaveTime < InProgressSaveSeconds)
 	{
 		return false;
 	}
@@ -193,7 +191,6 @@ bool FForcedReaudit::WritePending(bool bInProgress, double Now)
 	LastFailedWriteTime.Reset();
 	bWarnedWriteFailure = false;
 	bPendingChanged = false;
-	ResolvedSinceSave = 0;
 	LastSaveTime = Now;
 	return true;
 }

@@ -45,6 +45,7 @@
 #include "Misc/App.h"
 #include "Misc/CoreMisc.h"
 #include "Misc/FeedbackContext.h"
+#include "Misc/SlowTask.h"
 #include "AssetCompilingManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Framework/Application/SlateApplication.h"
@@ -67,7 +68,8 @@ namespace
 		true,
 		TEXT("Re-audit assets that change on disk while the editor runs, such as after a source control sync. ")
 		TEXT("0: asset registry events queue nothing and a removed asset's audit is deleted at once. ")
-		TEXT("Fathom.Reaudit and the checks that protect resident assets still work."));
+		TEXT("Fathom.Reaudit, the checks that protect resident assets and the reload notification still work, and deferred audits are still ")
+		TEXT("re-checked once what blocked them is reloaded, saved, unloaded or clean again."));
 
 	TAutoConsoleVariable<int32> CVarDebugWriteDelayMs(
 		TEXT("Fathom.Audit.Debug.WriteDelayMs"),
@@ -912,13 +914,24 @@ void UBlueprintAuditSubsystem::ProcessResolutions(double Now)
 	}
 
 	// A blocking package that went clean without a save (an undo, a revert):
-	// what it blocked may verify now. The deferrals stay; the re-check
-	// replaces or clears them.
+	// the dependency-dirty deferrals it blocked may verify now. The deferrals
+	// stay; the re-check replaces or clears them.
 	if (!CleanedPackages.IsEmpty())
 	{
 		const TSet<FName> Cleaned = MoveTemp(CleanedPackages);
 		CleanedPackages.Reset();
-		const int32 Requeued = ChangeQueue->RequeueResolved(Cleaned, ExternalChange->GetDeferrals(), Now);
+		// Only dependency-dirty deferrals: a changed or unverifiable one still
+		// needs a reload, and a compile toggles dependents dirty and clean
+		// again, which would otherwise requeue them for nothing.
+		TMap<FName, FDeferral> DependencyDirty;
+		for (const TPair<FName, FDeferral>& Pair : ExternalChange->GetDeferrals())
+		{
+			if (Pair.Value.Reason == EReauditDeferReason::DependencyDirty)
+			{
+				DependencyDirty.Add(Pair.Key, Pair.Value);
+			}
+		}
+		const int32 Requeued = ChangeQueue->RequeueResolved(Cleaned, DependencyDirty, Now);
 		UE_CLOG(Requeued > 0, LogFathomUELink, Verbose, TEXT("Fathom: %d deferred audit(s) queued for a re-check: a package they wait on has no unsaved changes now"),
 			Requeued);
 	}
@@ -1095,18 +1108,27 @@ FReloadOffer UBlueprintAuditSubsystem::ComputeReloadOffer(int64 DiskReadByteBudg
 {
 	const auto GetFacts = [this](FName Package) { return GetReloadCandidateFacts(Package); };
 	FReloadOffer Offer = ReloadOffer::Compute(ExternalChange->GetDeferrals(), GetFacts);
-	// At least one file per call, however large, so a big file cannot stall the offer.
-	bool bReadAny = false;
-	while (!Offer.NeedsDiskRead.IsEmpty() && (DiskReadByteBudget > 0 || !bReadAny))
+	// Each candidate is read at most once per call: one whose stat moved
+	// again stays unread, so it is not offered now, and a later refresh
+	// retries it. At least one file per call, however large.
+	TSet<FName> Read;
+	bool bReadMore = true;
+	while (bReadMore && !Offer.NeedsDiskRead.IsEmpty())
 	{
+		bReadMore = false;
 		for (const FName Package : Offer.NeedsDiskRead)
 		{
-			if (DiskReadByteBudget <= 0 && bReadAny)
+			if (Read.Contains(Package))
+			{
+				continue;
+			}
+			if (DiskReadByteBudget <= 0 && !Read.IsEmpty())
 			{
 				break;
 			}
 			DiskReadByteBudget -= FMath::Max<int64>(CheckReloadCandidateOnDisk(Package), 1);
-			bReadAny = true;
+			Read.Add(Package);
+			bReadMore = true;
 		}
 		Offer = ReloadOffer::Compute(ExternalChange->GetDeferrals(), GetFacts);
 	}
@@ -1185,7 +1207,7 @@ void UBlueprintAuditSubsystem::RefreshReloadNotification(bool bForce)
 	{
 		Lines.Add(FText::Format(
 			NSLOCTEXT("Fathom", "ReloadOfferNotReloadable",
-				"{0} {0}|plural(one=asset is,other=assets are) not offered: maps, engine content and assets held in memory are not reloaded in place. Restart the editor to load the change."),
+				"{0} {0}|plural(one=asset is,other=assets are) not offered: maps, engine content and assets held by the engine are not reloaded in place. Restart the editor to load the change."),
 			Offer.NotReloadablePackages.Num()));
 	}
 	const FText SubText = FText::Join(FText::FromString(TEXT("\n")), Lines);
@@ -1739,23 +1761,45 @@ bool UBlueprintAuditSubsystem::IsInsideModalOrSlowTask(FString* OutReason)
 	// (SSourceControlSubmit.cpp), material baking (MaterialBakingModule.cpp)
 	// and HLOD builds (HierarchicalLOD.cpp). OnChangeTick and the run's
 	// ticker then run nested in that frame, mid-operation.
+	FString Reason;
 	if (FSlateApplication::IsInitialized() && FSlateApplication::Get().GetActiveModalWindow().IsValid())
 	{
-		if (OutReason != nullptr)
-		{
-			*OutReason = TEXT("a modal window is open");
-		}
-		return true;
+		Reason = TEXT("a modal window is open");
 	}
-	if (GWarn != nullptr && !GWarn->GetScopeStack().IsEmpty())
+	else if (GWarn != nullptr && !GWarn->GetScopeStack().IsEmpty())
 	{
-		if (OutReason != nullptr)
-		{
-			*OutReason = TEXT("a slow task is running");
-		}
-		return true;
+		const FSlowTask* Top = GWarn->GetScopeStack().Last();
+		Reason = Top != nullptr && !Top->DefaultMessage.IsEmpty()
+			? FString::Printf(TEXT("a slow task is running (\"%s\")"), *Top->DefaultMessage.ToString())
+			: FString(TEXT("a slow task is running"));
 	}
-	return false;
+
+	// Game thread only. A wait this long is worth one line, since loads and
+	// the reload hold until it ends.
+	static double BlockedSince = 0.0;
+	static bool bLoggedLongBlock = false;
+	if (Reason.IsEmpty())
+	{
+		BlockedSince = 0.0;
+		bLoggedLongBlock = false;
+		return false;
+	}
+	const double Now = FPlatformTime::Seconds();
+	if (BlockedSince == 0.0)
+	{
+		BlockedSince = Now;
+	}
+	else if (!bLoggedLongBlock && Now - BlockedSince >= ModalOrSlowTaskLogSeconds)
+	{
+		bLoggedLongBlock = true;
+		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Audit loads and reloads have waited %.0f s: %s. They resume once it closes."),
+			Now - BlockedSince, *Reason);
+	}
+	if (OutReason != nullptr)
+	{
+		*OutReason = MoveTemp(Reason);
+	}
+	return true;
 }
 
 bool UBlueprintAuditSubsystem::IsSafeToLoadAssetsNow(FString& OutReason)
@@ -1802,12 +1846,23 @@ bool UBlueprintAuditSubsystem::IsSafeToLoadAssetsNow(FString& OutReason)
 
 bool UBlueprintAuditSubsystem::WaitForEditorIdle()
 {
+	const double Now = FPlatformTime::Seconds();
+
+	// Never bypassed: PIE always ends, and so does a modal or slow task, from
+	// whose nested tick a load is exactly what the gate exists to prevent.
+	// The bypass covers only async loading, editor package loads and GC.
+	if (IsPlayInEditorActive() || IsInsideModalOrSlowTask())
+	{
+		EditorIdleSince = 0.0;
+		IdleWaitStartTime = Now;
+		return false;
+	}
+
 	if (bIdleGateBypassed)
 	{
 		return true;
 	}
 
-	const double Now = FPlatformTime::Seconds();
 	if (IdleWaitStartTime == 0.0)
 	{
 		IdleWaitStartTime = Now;
@@ -1818,15 +1873,10 @@ bool UBlueprintAuditSubsystem::WaitForEditorIdle()
 	{
 		EditorIdleSince = 0.0;
 
-		// A PIE session always ends, and auditing during one would hitch it badly.
-		// A modal or slow task also ends, and loading from inside one is the
-		// nested tick the gate exists for. Wait them out without burning the
-		// give-up budget, so the bypass never loads from inside one.
-		if (IsPlayInEditorActive() || IsInsideModalOrSlowTask())
-		{
-			IdleWaitStartTime = Now;
-		}
-		else if (Now - IdleWaitStartTime >= GetMaxIdleWaitSeconds())
+		// PIE, modals and slow tasks returned above without burning the
+		// give-up budget. What is left (async loading, an editor package
+		// load, GC) can wedge, so the budget bypasses only those.
+		if (Now - IdleWaitStartTime >= GetMaxIdleWaitSeconds())
 		{
 			bIdleGateBypassed = true;
 			UE_LOG(LogFathomUELink, Warning,

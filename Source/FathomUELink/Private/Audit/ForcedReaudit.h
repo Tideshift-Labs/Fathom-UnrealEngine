@@ -37,11 +37,12 @@ public:
 	 */
 	static constexpr int32 WriterRevision = 1;
 
-	/** While the pass is in progress, the pending list is saved at most this often... */
+	/**
+	 * While the pass is in progress, the pending list is saved at most this
+	 * often: on time only, since a list of tens of thousands is sorted and
+	 * written on the game thread.
+	 */
 	static constexpr double InProgressSaveSeconds = 60.0;
-
-	/** ...or once this many packages resolved since the last save. */
-	static constexpr int32 InProgressSaveEveryResolved = 100;
 
 	/** After a failed write of the pending list, wait this long before the next try. */
 	static constexpr double FailedWriteBackoffSeconds = 30.0;
@@ -95,12 +96,11 @@ public:
 
 	/**
 	 * Write the pending list if it changed. After the pass, whenever it
-	 * changed; in progress, every InProgressSaveSeconds or
-	 * InProgressSaveEveryResolved resolutions, or at once with bForce (the
-	 * start of the pass, shutdown). Never before the pass has started this
-	 * session. A failed write waits FailedWriteBackoffSeconds, unless bForce,
-	 * and warns once until a write succeeds. Returns true if it wrote or
-	 * deleted the file.
+	 * changed; in progress, every InProgressSaveSeconds, or at once with
+	 * bForce (the start of the pass, shutdown). Never before the pass has
+	 * started this session. A failed write waits FailedWriteBackoffSeconds,
+	 * unless bForce, and warns once until a write succeeds. Returns true if
+	 * it wrote or deleted the file.
 	 */
 	bool SavePendingIfDue(double Now, bool bForce = false);
 
@@ -117,7 +117,6 @@ private:
 	bool bPassStarted = false;
 
 	bool bPendingChanged = false;
-	int32 ResolvedSinceSave = 0;
 	double LastSaveTime = 0.0;
 	TOptional<double> LastFailedWriteTime;
 	bool bWarnedWriteFailure = false;

@@ -389,29 +389,79 @@ bool FFathomAuditForcedReauditTest::RunTest(const FString& Parameters)
 		FileManager.DeleteDirectory(*ResumeDir, false, true);
 	}
 
-	// Many resolutions save before the period runs out.
+	// Before the pass starts, nothing is saved: an older revision's list on disk is left as it is.
 	{
-		const FString CountDir = MakeScratchDir();
+		const FString OwedDir = MakeScratchDir();
+		const FString OldList = FString::Printf(TEXT("@in-progress 0\n%s\n"), *B.ToString());
+		FFileHelper::SaveStringToFile(OldList, *FForcedReaudit::GetPendingPath(OwedDir));
 		FForcedReaudit Forced;
-		Forced.Load(CountDir, 1);
-		TSet<FName> Many;
-		for (int32 Index = 0; Index < FForcedReaudit::InProgressSaveEveryResolved + 1; ++Index)
-		{
-			Many.Add(FName(*FString::Printf(TEXT("/Game/T/Many%d"), Index)));
-		}
-		Forced.BeginFullRun(Many, NeverGone);
+		Forced.Load(OwedDir, 1);
+		Forced.Resolve(B);
+		TestFalse(TEXT("Not started: a forced save writes nothing"), Forced.SavePendingIfDue(0.0, /*bForce*/ true));
+		FString OnDisk;
+		FFileHelper::LoadFileToString(OnDisk, *FForcedReaudit::GetPendingPath(OwedDir));
+		TestEqual(TEXT("The old list is untouched"), OnDisk, OldList);
+		FileManager.DeleteDirectory(*OwedDir, false, true);
+	}
+
+	// In progress, saves wait for the period however many resolve.
+	{
+		const FString TimeDir = MakeScratchDir();
+		FForcedReaudit Forced;
+		Forced.Load(TimeDir, 1);
+		Forced.BeginFullRun(ABC, NeverGone);
 		Forced.SavePendingIfDue(0.0, /*bForce*/ true);
-		int32 Resolved = 0;
-		for (const FName Package : Many)
+		Forced.Resolve(A);
+		Forced.Resolve(B);
+		TestFalse(TEXT("Within the period: not saved"), Forced.SavePendingIfDue(FForcedReaudit::InProgressSaveSeconds - 1.0));
+		TestEqual(TEXT("Still three on disk"), ReadPendingLines(TimeDir).Num(), 3);
+		TestTrue(TEXT("After the period: saved"), Forced.SavePendingIfDue(FForcedReaudit::InProgressSaveSeconds));
+		TestEqual(TEXT("One on disk"), ReadPendingLines(TimeDir).Num(), 1);
+		FileManager.DeleteDirectory(*TimeDir, false, true);
+	}
+
+	// Cancelled mid-pass: Done saves the list, and the next launch resumes from it.
+	{
+		const FString CancelDir = MakeScratchDir();
 		{
-			if (Resolved++ < FForcedReaudit::InProgressSaveEveryResolved)
-			{
-				Forced.Resolve(Package);
-			}
+			FForcedReaudit Forced;
+			Forced.Load(CancelDir, 1);
+			Forced.BeginFullRun(ABC, NeverGone);
+			Forced.SavePendingIfDue(0.0, /*bForce*/ true);
+			Forced.Resolve(A);
+			TestFalse(TEXT("A cancelled pass does not complete"), Forced.CompleteFullRun(/*bCancelled*/ true, 1.0));
+			TestTrue(TEXT("Still incomplete"), Forced.IsPassIncomplete());
+			TestTrue(TEXT("Done saves the progress"), Forced.SavePendingIfDue(1.0, /*bForce*/ true));
+			TestFalse(TEXT("No marker after a cancel"), FileManager.FileExists(*FForcedReaudit::GetMarkerPath(CancelDir)));
 		}
-		TestTrue(TEXT("Saved by count within the period"), Forced.SavePendingIfDue(1.0));
-		TestEqual(TEXT("One left on disk"), ReadPendingLines(CountDir).Num(), 1);
-		FileManager.DeleteDirectory(*CountDir, false, true);
+		FForcedReaudit Next;
+		Next.Load(CancelDir, 1);
+		TestTrue(TEXT("Resumed after a cancel"), Next.IsPassIncomplete() && !Next.IsFullPassOwed());
+		TestTrue(TEXT("Only the remainder is forced"), !Next.ShouldForce(A) && Next.ShouldForce(B) && Next.ShouldForce(C));
+		FileManager.DeleteDirectory(*CancelDir, false, true);
+	}
+
+	// The pending list is written but the marker is not: the pass stays incomplete and resumes.
+	{
+		const FString FailDir = MakeScratchDir();
+		// A directory where the marker goes makes its replace fail.
+		FileManager.MakeDirectory(*FForcedReaudit::GetMarkerPath(FailDir), true);
+		AddExpectedMessagePlain(TEXT("Failed to replace"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 0);
+		AddExpectedMessagePlain(TEXT("the forced re-audit finishes at a later launch"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+		{
+			FForcedReaudit Forced;
+			Forced.Load(FailDir, 1);
+			Forced.BeginFullRun(ABC, NeverGone);
+			Forced.Resolve(A);
+			TestFalse(TEXT("The marker write fails"), Forced.CompleteFullRun(/*bCancelled*/ false, 0.0));
+			TestTrue(TEXT("Still incomplete"), Forced.IsPassIncomplete());
+			TestTrue(TEXT("The list on disk is in progress"), PendingSaysInProgress(FailDir));
+		}
+		FForcedReaudit Next;
+		Next.Load(FailDir, 1);
+		TestTrue(TEXT("The next launch resumes"), Next.IsPassIncomplete() && !Next.IsFullPassOwed());
+		TestTrue(TEXT("With the remainder"), !Next.ShouldForce(A) && Next.ShouldForce(B) && Next.ShouldForce(C));
+		FileManager.DeleteDirectory(*FailDir, false, true);
 	}
 
 	// A pending list from an older revision's pass is ignored when the pass is owed.

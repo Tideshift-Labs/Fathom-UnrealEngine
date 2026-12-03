@@ -677,6 +677,9 @@ private:
 	/** The reload notification is recomputed at most this often. */
 	static constexpr double ReloadNotificationRefreshSeconds = 2.0;
 
+	/** IsInsideModalOrSlowTask logs once when it has blocked this long. */
+	static constexpr double ModalOrSlowTaskLogSeconds = 180.0;
+
 	/** Bytes of blocking packages' files read per notification refresh (at least one file), so a large sync does not hitch one frame. */
 	static constexpr int64 ReloadDiskBytesPerRefresh = 32 * 1024 * 1024;
 
