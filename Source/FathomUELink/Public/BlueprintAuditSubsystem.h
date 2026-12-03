@@ -14,6 +14,7 @@
 
 #include "BlueprintAuditSubsystem.generated.h"
 
+class FExternalChangeQueue;
 class FExternalChangeState;
 class IAssetRegistry;
 class IConsoleObject;
@@ -22,6 +23,7 @@ struct FAuditWriteState;
 struct FDiskPackageInfo;
 struct FEndLoadPackageContext;
 struct FReauditWalkCache;
+struct FStaleHashJob;
 
 /** State machine phases for the startup stale check. */
 enum class EStaleCheckPhase : uint8
@@ -43,7 +45,7 @@ enum class EStaleCheckRunKind : uint8
 	/** A full check requested in session. */
 	Reaudit,
 
-	/** A check of packages changed on disk in session. */
+	/** A check of packages changed on disk in session, taken from the external change queue. */
 	Incremental
 };
 
@@ -88,7 +90,7 @@ struct FStaleCheckEntry
 	 */
 	TSharedPtr<const FDiskPackageInfo> Disk;
 
-	/** Re-audit even when the stored hash matches. No run sets it yet. */
+	/** Re-audit even when the stored hash matches. No run sets it yet (the forced re-audit will). */
 	bool bForce = false;
 
 	/** An entry for a registry asset, with its package, source and audit paths filled in. */
@@ -103,6 +105,15 @@ struct FStaleHashResult
 {
 	TArray<FStaleCheckEntry> StaleEntries;
 	bool bCancelled = false;
+
+	/** Packages whose source file was gone when read. */
+	TArray<FName> MissingPackages;
+
+	/** Packages whose file could not be read or hashed: retried. */
+	TArray<FName> FailedReads;
+
+	/** Disk assets of load-guard-only packages, checked with IsLoadSafeBlueprintAsset. */
+	TArray<FAssetData> GuardAssets;
 };
 
 /**
@@ -133,14 +144,64 @@ private:
 	/** An optional module registered an extension: snapshot its witness classes' resident packages now. */
 	void OnAuditExtensionRegistered();
 
-	/** Registry assets added or updated on disk: the walk's cached dependencies may be stale. Any thread. */
+	/**
+	 * Registry assets added or updated on disk: restart the quiet gap, requeue
+	 * deferrals they block, and queue the packages worth re-auditing (any that
+	 * might be audited, and any Blueprint, for the load guard). The registry
+	 * broadcasts on the game thread only.
+	 */
 	void OnRegistryAssetsChanged(TConstArrayView<FAssetData> Assets);
 
-	/** Delete the audit file when a Blueprint asset is removed from the project. */
+	/** An asset was removed. See HandleRemovedPackage. */
 	void OnAssetRemoved(const FAssetData& AssetData);
 
-	/** Delete the old-path audit file when a Blueprint asset is renamed or moved. */
+	/** An asset was renamed in the editor. Its old path is handled as removed. */
 	void OnAssetRenamed(const FAssetData& AssetData, const FString& OldObjectPath);
+
+	/**
+	 * A package left the registry. Never deletes directly and never tests the
+	 * class (a Blueprint DataAsset's class may be gone too): if an audit exists
+	 * at the path, the next batch deletes it when the source is absent and
+	 * classifies the file otherwise, since a delete then create shows up as
+	 * Removed then Added. With Fathom.Audit.WatchExternalChanges 0 the audit is
+	 * deleted at once, as before.
+	 */
+	void HandleRemovedPackage(FName Package);
+
+	/**
+	 * Should a changed registry asset be queued: it may get an audit (an entry,
+	 * or a class the sets do not know yet), it is a Blueprint (the load guard
+	 * checks those anywhere), or an audit already exists for its package.
+	 */
+	bool IsRelevantChange(const FAssetData& Asset) const;
+
+	/** True during the registry's initial scan. Its events are not changes: the startup run covers every file. */
+	static bool IsInitialRegistryScan();
+
+	/**
+	 * The permanent 0.5 s ticker. Drains landed and rejected writes, then,
+	 * with no run in progress: a Fathom.Reaudit request, then a reload request
+	 * (the notification's, later), then a due batch of external changes.
+	 */
+	bool OnChangeTick(float DeltaTime);
+
+	/** The notification's Reload, run from OnChangeTick. A seam: nothing requests a reload yet. Returns true if it started one. */
+	bool TryProcessReloadRequest();
+
+	/** Fathom.Reaudit: re-check every audited asset in a full run, un-parking everything first. */
+	void RequestReaudit();
+
+	/** The packages of an incremental run, from the change queue. Deletes audits whose source is gone. */
+	void BuildIncrementalList(IAssetRegistry& AssetRegistry, FStaleHashJob& OutJob);
+
+	/** Phase 2 results that are not stale entries: missing sources, failed reads, and the load guard's disk check. */
+	void HandleHashSideResults(IAssetRegistry& AssetRegistry, const FStaleHashResult& Result);
+
+	/** Delete the package's audit, if there is one, once its source is confirmed absent on disk. */
+	void DeleteAuditIfSourceAbsent(FName Package);
+
+	/** Delete the package's audit and forget its deferral, retries and any write in flight. Why is logged. */
+	void DeleteAuditForPackage(FName Package, const TCHAR* Why);
 
 	/**
 	 * Start a stale-check run and register its ticker. The only place a run
@@ -172,8 +233,11 @@ private:
 	 */
 	void ProcessSingleStaleEntry(const FStaleCheckEntry& Entry);
 
-	/** Count a retry for the package and log it. The run leaves the entry; the next run checks it again. */
+	/** A retry in the current run: counted for the run's summary, then RequeueRetry. */
 	void NoteRetry(FName Package, const FString& Reason);
+
+	/** Requeue the package for the next batch, or park it after FExternalChangeQueue::MaxAttempts. Logs either way. */
+	void RequeueRetry(FName Package, const FString& Reason);
 
 	/**
 	 * PR3b: release the file handles of witnessed packages the run's loads
@@ -221,7 +285,12 @@ private:
 	/** Count- and time-gated GC, draining the compile queue first. */
 	void MaybeCollectGarbage();
 
-	/** Abandon the remaining stale entries. Anything unprocessed is re-checked next launch. */
+	/**
+	 * Fathom.CancelAudit: stop the current run (hashing stops at the next
+	 * file, processing at the next entry), drop pending changes except
+	 * removals, and any Fathom.Reaudit request. Deferrals stay. The cancelled
+	 * run writes the skip report and manifest but sweeps nothing.
+	 */
 	void CancelStaleCheck();
 
 	/** True while a PIE session is running. */
@@ -253,10 +322,15 @@ private:
 	/** DefaultMaxIdleWaitSeconds, or the Fathom.Audit.Debug.MaxIdleWaitSeconds override. */
 	static double GetMaxIdleWaitSeconds();
 
-	/** Walk the audit directory and delete audit files whose source .uasset no longer exists. */
+	/** Walk the audit directory and delete orphaned audit files. See SweepOrphanedAuditFilesInDir. */
 	void SweepOrphanedAuditFiles();
 
-	/** Walk a single audit directory and delete files whose source .uasset no longer exists. */
+	/**
+	 * Walk a single audit directory and delete files whose package is no
+	 * longer auditable, has no registry assets, or has no source file on
+	 * disk. The last catches what the registry missed, such as the old side
+	 * of a folder move.
+	 */
 	void SweepOrphanedAuditFilesInDir(const FString& BaseDir);
 
 	/**
@@ -289,6 +363,9 @@ private:
 	/** Phase 2 stopped early. Done then skips the sweeps, which assume a complete run. */
 	bool bRunCancelled = false;
 
+	/** The run reached BuildingList: the load guard is initialized and the list is real. */
+	bool bRunListBuilt = false;
+
 	/** Phase 1's list. Moved to the Phase 2 worker; ScannedCount keeps its size for the summary. */
 	TArray<FStaleCheckEntry> StaleCheckEntries;
 	int32 ScannedCount = 0;
@@ -305,6 +382,12 @@ private:
 
 	/** Stale entries left for a later run because a read, a load or a file was not settled. */
 	int32 StaleRetryCount = 0;
+
+	/** Audits deleted by the run: source absent, or now a redirector. */
+	int32 StaleDeletedCount = 0;
+
+	/** An incremental run's batch size, changed plus removed packages. Large batches sweep at Done. */
+	int32 IncrementalBatchSize = 0;
 
 	/** The run's deferred and retried packages, for the summary. */
 	TArray<FName> RunDeferredPackages;
@@ -349,6 +432,26 @@ private:
 
 	/** Registered by Initialize, unregistered by Deinitialize. */
 	IConsoleObject* CancelAuditCommand = nullptr;
+	IConsoleObject* ReauditCommand = nullptr;
+
+	// --- External change trigger ---
+	/** Pending changes, the registry event clock, retries and parking. See FExternalChangeQueue. */
+	TSharedPtr<FExternalChangeQueue> ChangeQueue;
+
+	/** OnChangeTick's handle. Registered for the subsystem's lifetime. */
+	FTSTicker::FDelegateHandle ChangeTickerHandle;
+
+	/** Fathom.Reaudit was run; OnChangeTick starts the run once no other is in progress. */
+	bool bReauditRequested = false;
+
+	/** Set by the notification's Reload (a later stage); OnChangeTick runs it once no run is in progress. */
+	bool bReloadRequested = false;
+
+	/** FAuditLoadGuard::GetSkipSetVersion when the skip report and manifest were last written. */
+	uint32 WrittenSkipSetVersion = 0;
+
+	/** Throttles the "waiting for the registry to go quiet" log line. */
+	double LastQuietLogTime = 0.0;
 
 	/** Phase 2: background future that computes hashes and returns stale entries. */
 	TFuture<FStaleHashResult> Phase2Future;
@@ -375,7 +478,11 @@ private:
 	/** Clause (c)'s environment, evaluated once per run. */
 	bool bOpenLoaderLocksFile = false;
 
-	/** The run's class sets, for classifying stale entries from their disk data. */
+	/**
+	 * The run's class sets, for classifying stale entries from their disk data.
+	 * Recomputed for every run, incremental batches included, since a sync can
+	 * add Blueprint classes. Between runs, the registry handlers use the last ones.
+	 */
 	TSet<FTopLevelAssetPath> RunBlueprintClasses;
 	TSet<FTopLevelAssetPath> RunDataAssetClasses;
 
@@ -402,6 +509,12 @@ private:
 	 * distracting than informative.
 	 */
 	static constexpr int32 ProgressNotificationThreshold = 25;
+
+	/** An incremental batch of at least this many packages runs the orphan sweep at Done, as a full run does. */
+	static constexpr int32 IncrementalSweepThreshold = 25;
+
+	/** OnChangeTick's period. */
+	static constexpr float ChangeTickSeconds = 0.5f;
 
 	/**
 	 * GC is count- AND time-gated. The count alone was fine when the bulk re-audit

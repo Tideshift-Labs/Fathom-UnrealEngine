@@ -569,19 +569,3 @@ const FDeferral* FExternalChangeState::FindDeferral(FName Package) const
 {
 	return Deferrals.Find(Package);
 }
-
-int32 FExternalChangeState::NoteRetry(FName Package)
-{
-	return ++RetryCounts.FindOrAdd(Package);
-}
-
-void FExternalChangeState::ClearRetries(FName Package)
-{
-	RetryCounts.Remove(Package);
-}
-
-int32 FExternalChangeState::GetRetryCount(FName Package) const
-{
-	const int32* Count = RetryCounts.Find(Package);
-	return Count != nullptr ? *Count : 0;
-}

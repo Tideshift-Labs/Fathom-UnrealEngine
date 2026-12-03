@@ -363,7 +363,7 @@ bool FFathomAuditWitnessTest::RunTest(const FString& Parameters)
 		TestNull(TEXT("A garbage package's record is not found"), State.FindRecord(Doomed).Record);
 	}
 
-	// Deferrals and retries.
+	// Deferrals. Retries are FExternalChangeQueue's (Fathom.Audit.ChangeQueue).
 	const FName Entry(TEXT("/Game/FathomTest/Entry"));
 	const FName Blocking(TEXT("/Game/FathomTest/Parent"));
 	State.RecordDeferral(Entry, FDeferral{ EReauditDeferReason::Changed, Blocking });
@@ -379,11 +379,6 @@ bool FFathomAuditWitnessTest::RunTest(const FString& Parameters)
 	State.ClearDeferral(Entry);
 	TestNull(TEXT("A cleared deferral is gone"), State.FindDeferral(Entry));
 	TestEqual(TEXT("Reason names match the log format"), FString(LexToString(EReauditDeferReason::DependencyDirty)), FString(TEXT("dependency-dirty")));
-
-	TestEqual(TEXT("First retry"), State.NoteRetry(Entry), 1);
-	TestEqual(TEXT("Second retry"), State.NoteRetry(Entry), 2);
-	State.ClearRetries(Entry);
-	TestEqual(TEXT("Retries clear"), State.GetRetryCount(Entry), 0);
 	return true;
 }
 

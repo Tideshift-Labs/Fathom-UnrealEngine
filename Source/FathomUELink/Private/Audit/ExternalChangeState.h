@@ -174,7 +174,7 @@ namespace AuditIdentity
 
 /**
  * The re-audit's knowledge of resident packages: load witnesses, the pre-init
- * snapshot, deferrals and retry counts. Game thread only.
+ * snapshot and deferrals. Game thread only.
  */
 class FExternalChangeState
 {
@@ -272,17 +272,12 @@ public:
 	 */
 	bool QualifiesForLoaderReset(const UPackage* Package) const;
 
-	//~ Deferrals and retries, by package.
+	//~ Deferrals, by package. Retries and parking live in FExternalChangeQueue.
 
 	void RecordDeferral(FName Package, const FDeferral& Deferral);
 	void ClearDeferral(FName Package);
 	const FDeferral* FindDeferral(FName Package) const;
 	const TMap<FName, FDeferral>& GetDeferrals() const { return Deferrals; }
-
-	/** Count one more retry for the package and return the count. */
-	int32 NoteRetry(FName Package);
-	void ClearRetries(FName Package);
-	int32 GetRetryCount(FName Package) const;
 
 	int32 NumWitnesses() const { return Witnesses.Num(); }
 	int32 NumSnapshotRecords() const { return Snapshot.Num(); }
@@ -307,7 +302,6 @@ private:
 	TMap<FName, FLoadWitness> Snapshot;
 
 	TMap<FName, FDeferral> Deferrals;
-	TMap<FName, int32> RetryCounts;
 
 	bool bCapturing = false;
 	TSet<TWeakObjectPtr<UPackage>> Captured;

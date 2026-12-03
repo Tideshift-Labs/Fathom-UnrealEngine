@@ -16,10 +16,13 @@
 #include "Audit/AuditLoadGuard.h"
 #include "Audit/AuditPackageRead.h"
 #include "Audit/AuditWrite.h"
+#include "Audit/ExternalChangeQueue.h"
 #include "Audit/ExternalChangeState.h"
 #include "Audit/MaterialAuditor.h"
 #include "Audit/ReauditGate.h"
 #include "Audit/StaleCheckClassifier.h"
+#include "Audit/StaleCheckWorker.h"
+#include "Blueprint/BlueprintSupport.h"
 #include "UObject/Linker.h"
 #include "UObject/LinkerLoad.h"
 #include "UObject/UObjectGlobals.h"
@@ -28,6 +31,7 @@
 #include "Materials/MaterialInstanceConstant.h"
 #include "BehaviorTree/BehaviorTree.h"
 #include "Audit/AuditExtensionRegistry.h"
+#include "UObject/ObjectRedirector.h"
 #include "UObject/ObjectSaveContext.h"
 #include "Editor.h"
 #include "Misc/App.h"
@@ -47,6 +51,13 @@ namespace
 		TEXT("Fathom.Audit.Debug.ForceNotIdlePeriod"),
 		0.0f,
 		TEXT("Debug: alternate the audit's idle gate between \"not idle\" and \"idle\" every N seconds. 0 disables."));
+
+	TAutoConsoleVariable<bool> CVarWatchExternalChanges(
+		TEXT("Fathom.Audit.WatchExternalChanges"),
+		true,
+		TEXT("Re-audit assets that change on disk while the editor runs, such as after a source control sync. ")
+		TEXT("0: asset registry events queue nothing and a removed asset's audit is deleted at once. ")
+		TEXT("Fathom.Reaudit and the checks that protect resident assets still work."));
 
 	TAutoConsoleVariable<int32> CVarDebugWriteDelayMs(
 		TEXT("Fathom.Audit.Debug.WriteDelayMs"),
@@ -145,71 +156,6 @@ namespace
 		});
 		return Task;
 	}
-
-	/**
-	 * Phase 2, on a worker: the entries whose source hash differs from the
-	 * hash stored in their audit, or that are forced. Takes everything by value
-	 * so it shares nothing with the subsystem, except the asset registry, which
-	 * outlives the editor subsystems. Stops at the next file once bCancel is set.
-	 */
-	FStaleHashResult ComputeStaleEntries(TArray<FStaleCheckEntry> Entries, TSharedRef<std::atomic<bool>> bCancel,
-		const IAssetRegistry* AssetRegistry)
-	{
-		FStaleHashResult Result;
-		TArray<FStaleCheckEntry>& StaleResults = Result.StaleEntries;
-
-		for (FStaleCheckEntry& Entry : Entries)
-		{
-			if (bCancel->load(std::memory_order_relaxed))
-			{
-				UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Stale check hashing cancelled"));
-				Result.bCancelled = true;
-				break;
-			}
-
-			if (Entry.SourcePath.IsEmpty())
-			{
-				continue;
-			}
-
-			// Stat and hash. A stale or forced entry also gets the package data:
-			// the re-audit gate needs its summary and dependencies, and they
-			// decide how to load it. A fresh entry is never read further, which
-			// keeps the engine's leak in that read (see AuditPackageRead.h) to
-			// changed files. An empty stored hash (no audit) always differs.
-			const FString StoredHash = FAuditFileUtils::ReadStoredAuditHashFromFile(Entry.AuditPath);
-			FAuditPackageReadOptions ReadOptions;
-			ReadOptions.AssetRegistry = AssetRegistry;
-			ReadOptions.PackageName = Entry.Asset.PackageName;
-			ReadOptions.ExpectedHash = StoredHash;
-			ReadOptions.bForce = Entry.bForce;
-			ReadOptions.Cancel = &bCancel.Get();
-			FAuditPackageReadResult Read = AuditPackageRead::ReadPackage(Entry.SourcePath, ReadOptions);
-			if (Read.Hash.IsEmpty())
-			{
-				UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to compute hash for %s"), *Entry.SourcePath);
-				continue;
-			}
-
-			if (Read.Hash != StoredHash || Entry.bForce)
-			{
-				Entry.CurrentHash = Read.Hash;
-				// A file that changed while it was read, or whose package data did
-				// not read, carries no disk data: the gate retries it.
-				if (Read.Status == EAuditPackageReadStatus::Ok)
-				{
-					Entry.Stat = Read.Disk.Stat;
-					if (Read.Disk.bHasPackageData)
-					{
-						Entry.Disk = MakeShared<const FDiskPackageInfo>(MoveTemp(Read.Disk));
-					}
-				}
-				StaleResults.Add(MoveTemp(Entry));
-			}
-		}
-
-		return Result;
-	}
 }
 
 void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -237,22 +183,35 @@ void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 	UPackage::PackageSavedWithContextEvent.AddUObject(this, &UBlueprintAuditSubsystem::OnPackageSaved);
 
+	// The external change trigger. The handlers only record; OnChangeTick acts.
+	ChangeQueue = MakeShared<FExternalChangeQueue>();
+	ChangeQueue->SetWatching(CVarWatchExternalChanges.GetValueOnGameThread());
+
 	IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 	AssetRegistry.OnAssetRemoved().AddUObject(this, &UBlueprintAuditSubsystem::OnAssetRemoved);
 	AssetRegistry.OnAssetRenamed().AddUObject(this, &UBlueprintAuditSubsystem::OnAssetRenamed);
-	// Only invalidates the walk's cached dependencies; the re-audit triggers are stage C.
 	AssetRegistry.OnAssetsAdded().AddUObject(this, &UBlueprintAuditSubsystem::OnRegistryAssetsChanged);
 	AssetRegistry.OnAssetsUpdatedOnDisk().AddUObject(this, &UBlueprintAuditSubsystem::OnRegistryAssetsChanged);
 
 	StartRun(EStaleCheckRunKind::Startup);
+
+	ChangeTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+		FTickerDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::OnChangeTick), ChangeTickSeconds);
 
 	// The audit no longer blocks the editor, so there is no modal to cancel from.
 	// This is the escape hatch for anyone who wants the remainder deferred to the
 	// next launch instead of trickling through this session.
 	CancelAuditCommand = IConsoleManager::Get().RegisterConsoleCommand(
 		TEXT("Fathom.CancelAudit"),
-		TEXT("Abandon the remaining startup audit. Unprocessed assets are re-checked on the next editor launch."),
+		TEXT("Stop the current Fathom audit and drop queued external changes (removals are kept). ")
+		TEXT("Unprocessed assets are re-checked on the next editor launch, or by Fathom.Reaudit."),
 		FConsoleCommandDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::CancelStaleCheck));
+
+	ReauditCommand = IConsoleManager::Get().RegisterConsoleCommand(
+		TEXT("Fathom.Reaudit"),
+		TEXT("Re-check every audited asset against its file on disk, as at editor startup, and re-audit the changed ones. ")
+		TEXT("Also retries assets set aside after repeated failures."),
+		FConsoleCommandDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::RequestReaudit));
 
 	FAuditFileUtils::WriteAuditManifest();
 
@@ -261,11 +220,16 @@ void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UBlueprintAuditSubsystem::Deinitialize()
 {
-	// 1. Remove ticker (prevents new ticks)
+	// 1. Remove tickers (prevents new ticks)
 	if (StaleCheckTickerHandle.IsValid())
 	{
 		FTSTicker::GetCoreTicker().RemoveTicker(StaleCheckTickerHandle);
 		StaleCheckTickerHandle.Reset();
+	}
+	if (ChangeTickerHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(ChangeTickerHandle);
+		ChangeTickerHandle.Reset();
 	}
 
 	// Stop Phase 2 hashing at the next file instead of waiting for all of it.
@@ -292,6 +256,11 @@ void UBlueprintAuditSubsystem::Deinitialize()
 	{
 		IConsoleManager::Get().UnregisterConsoleObject(CancelAuditCommand);
 		CancelAuditCommand = nullptr;
+	}
+	if (ReauditCommand != nullptr)
+	{
+		IConsoleManager::Get().UnregisterConsoleObject(ReauditCommand);
+		ReauditCommand = nullptr;
 	}
 
 	if (FModuleManager::Get().IsModuleLoaded("AssetRegistry"))
@@ -397,10 +366,25 @@ void UBlueprintAuditSubsystem::OnPackageSaved(const FString& PackageFileName, UP
 		}
 		// On-save audits it; a deferral would only be stale.
 		ExternalChange->ClearDeferral(Package->GetFName());
+
+		// Entries deferred on this package can now be verified against it.
+		if (ChangeQueue.IsValid())
+		{
+			ChangeQueue->SetWatching(CVarWatchExternalChanges.GetValueOnGameThread());
+			ChangeQueue->RequeueBlockedBy(Package->GetFName(), ExternalChange->GetDeferrals(), FPlatformTime::Seconds());
+		}
 	}
 
 	if (!bAuditable)
 	{
+		return;
+	}
+
+	// An in-editor rename leaves a redirector at the old path. Its save is
+	// when the old audit goes: the delete rule's redirector case.
+	if (const UObject* Primary = Package->FindAssetInPackage(); Primary != nullptr && Primary->IsA<UObjectRedirector>())
+	{
+		DeleteAuditForPackage(Package->GetFName(), TEXT("saved as a redirector"));
 		return;
 	}
 
@@ -442,72 +426,251 @@ void UBlueprintAuditSubsystem::OnAuditExtensionRegistered()
 void UBlueprintAuditSubsystem::OnRegistryAssetsChanged(TConstArrayView<FAssetData> Assets)
 {
 	bRegistryChangedSinceWalk.store(true, std::memory_order_relaxed);
+
+	// The registry broadcasts on the game thread only (CanBroadcastEvents);
+	// everything below is game-thread state.
+	if (!ChangeQueue.IsValid() || !ensure(IsInGameThread()) || IsInitialRegistryScan())
+	{
+		return;
+	}
+
+	// Before any filtering: loads wait for the registry to go quiet, whatever
+	// the event was about.
+	const double Now = FPlatformTime::Seconds();
+	ChangeQueue->NoteRegistryEvent(Now);
+	ChangeQueue->SetWatching(CVarWatchExternalChanges.GetValueOnGameThread());
+	if (!ChangeQueue->IsWatching())
+	{
+		return;
+	}
+
+	TSet<FName> Seen;
+	TSet<FName> Queued;
+	for (const FAssetData& Asset : Assets)
+	{
+		const FName Package = Asset.PackageName;
+		Seen.Add(Package);
+		if (Queued.Contains(Package))
+		{
+			continue;
+		}
+		// A parked package is un-parked by any event on it.
+		if (ChangeQueue->IsParked(Package) || IsRelevantChange(Asset))
+		{
+			ChangeQueue->OnPackageChanged(Package, Now);
+			Queued.Add(Package);
+		}
+	}
+
+	// What these packages blocked may verify now, or defer on the new files.
+	// One pass over the deferrals for the whole event.
+	if (ExternalChange.IsValid())
+	{
+		ChangeQueue->RequeueBlockedBy(Seen, ExternalChange->GetDeferrals(), Now);
+	}
+}
+
+bool UBlueprintAuditSubsystem::IsRelevantChange(const FAssetData& Asset) const
+{
+	const FString PackageName = Asset.PackageName.ToString();
+	const bool bBlueprint = Asset.FindTag(FBlueprintTags::GeneratedClassPath) || RunBlueprintClasses.Contains(Asset.AssetClassPath);
+	if (!FAuditFileUtils::IsAuditablePackage(PackageName))
+	{
+		// Read for the load guard only: a broken Blueprint anywhere taints
+		// the audited assets that hard-reference it.
+		return bBlueprint;
+	}
+	if (bBlueprint)
+	{
+		return true;
+	}
+	FStaleCheckEntry Unused;
+	const EStaleCheckClassification Classification =
+		FStaleCheckClassifier::TryMakeEntry(Asset, RunBlueprintClasses, RunDataAssetClasses, Unused);
+	if (Classification == EStaleCheckClassification::Entry || Classification == EStaleCheckClassification::UnknownClass)
+	{
+		return true;
+	}
+	// Anything else (a redirector, a type on-save audits more widely) matters
+	// only if it has an audit to refresh or delete.
+	return IFileManager::Get().FileExists(*FAuditFileUtils::GetAuditOutputPath(PackageName));
+}
+
+bool UBlueprintAuditSubsystem::IsInitialRegistryScan()
+{
+	const IAssetRegistry* AssetRegistry = IAssetRegistry::Get();
+	return AssetRegistry == nullptr || AssetRegistry->IsLoadingAssets();
 }
 
 void UBlueprintAuditSubsystem::OnAssetRemoved(const FAssetData& AssetData)
 {
-	const FString PackageName = AssetData.PackageName.ToString();
-	if (!FAuditFileUtils::IsAuditablePackage(PackageName))
-	{
-		return;
-	}
-
-	bool bHandled = AssetData.IsInstanceOf(UBlueprint::StaticClass()) ||
-		AssetData.IsInstanceOf(UDataTable::StaticClass()) ||
-		AssetData.IsInstanceOf(UUserDefinedStruct::StaticClass()) ||
-		AssetData.IsInstanceOf(UDataAsset::StaticClass()) ||
-		AssetData.IsInstanceOf(UMaterialInterface::StaticClass()) ||
-		AssetData.IsInstanceOf(UBehaviorTree::StaticClass());
-
-	if (!bHandled)
-	{
-		for (const auto& Ext : FAuditExtensionRegistry::Get().GetExtensions())
-		{
-			if (Ext.IsHandledAsset && Ext.IsHandledAsset(AssetData))
-			{
-				bHandled = true;
-				break;
-			}
-		}
-	}
-
-	if (bHandled)
-	{
-		FBlueprintAuditor::DeleteAuditFile(FBlueprintAuditor::GetAuditOutputPath(PackageName));
-	}
+	HandleRemovedPackage(AssetData.PackageName);
 }
 
 void UBlueprintAuditSubsystem::OnAssetRenamed(const FAssetData& AssetData, const FString& OldObjectPath)
 {
-	const FString OldPackageName = FPackageName::ObjectPathToPackageName(OldObjectPath);
-	if (!FAuditFileUtils::IsAuditablePackage(OldPackageName))
+	HandleRemovedPackage(FName(*FPackageName::ObjectPathToPackageName(OldObjectPath)));
+}
+
+void UBlueprintAuditSubsystem::HandleRemovedPackage(FName Package)
+{
+	bRegistryChangedSinceWalk.store(true, std::memory_order_relaxed);
+	if (!ChangeQueue.IsValid() || !ensure(IsInGameThread()))
 	{
 		return;
 	}
 
-	bool bHandled = AssetData.IsInstanceOf(UBlueprint::StaticClass()) ||
-		AssetData.IsInstanceOf(UDataTable::StaticClass()) ||
-		AssetData.IsInstanceOf(UUserDefinedStruct::StaticClass()) ||
-		AssetData.IsInstanceOf(UDataAsset::StaticClass()) ||
-		AssetData.IsInstanceOf(UMaterialInterface::StaticClass()) ||
-		AssetData.IsInstanceOf(UBehaviorTree::StaticClass());
-
-	if (!bHandled)
+	const double Now = FPlatformTime::Seconds();
+	ChangeQueue->SetWatching(CVarWatchExternalChanges.GetValueOnGameThread());
+	const bool bScanning = IsInitialRegistryScan();
+	if (!bScanning)
 	{
-		for (const auto& Ext : FAuditExtensionRegistry::Get().GetExtensions())
+		ChangeQueue->NoteRegistryEvent(Now);
+	}
+	// While scanning, the startup run and its sweep cover removals, unless
+	// watching is off, which keeps the immediate delete it always had.
+	if (bScanning && ChangeQueue->IsWatching())
+	{
+		return;
+	}
+
+	// No class test: the class of a Blueprint DataAsset can be gone with it.
+	// An audit at the path is all that matters.
+	const FString PackageName = Package.ToString();
+	const bool bAuditExists = FAuditFileUtils::IsAuditablePackage(PackageName)
+		&& IFileManager::Get().FileExists(*FAuditFileUtils::GetAuditOutputPath(PackageName));
+
+	switch (ChangeQueue->OnPackageRemoved(Package, bAuditExists, Now))
+	{
+	case ERemovedAuditAction::DeleteNow:
+		DeleteAuditForPackage(Package, TEXT("removed"));
+		break;
+	case ERemovedAuditAction::Queue:
+		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: %s left the asset registry; its audit is checked in the next batch"), *PackageName);
+		break;
+	case ERemovedAuditAction::None:
+		break;
+	}
+
+	if (ChangeQueue->IsWatching() && ExternalChange.IsValid())
+	{
+		ChangeQueue->RequeueBlockedBy(Package, ExternalChange->GetDeferrals(), Now);
+	}
+}
+
+bool UBlueprintAuditSubsystem::OnChangeTick(float DeltaTime)
+{
+	if (!ChangeQueue.IsValid())
+	{
+		return true;
+	}
+	const double Now = FPlatformTime::Seconds();
+	ChangeQueue->SetWatching(CVarWatchExternalChanges.GetValueOnGameThread());
+
+	// Writes report back from workers: a landed one resets the package's
+	// retries, a rejected one is another attempt.
+	if (WriteState.IsValid())
+	{
+		for (const FName Package : WriteState->TakeLanded())
 		{
-			if (Ext.IsHandledAsset && Ext.IsHandledAsset(AssetData))
-			{
-				bHandled = true;
-				break;
-			}
+			ChangeQueue->ClearRetries(Package);
+		}
+		for (const FName Package : WriteState->TakeRequeue())
+		{
+			RequeueRetry(Package, TEXT("its audit write was rejected: the file changed, or the write failed"));
 		}
 	}
 
-	if (bHandled)
+	if (StaleCheckTickerHandle.IsValid() || StaleCheckPhase != EStaleCheckPhase::Idle)
 	{
-		FBlueprintAuditor::DeleteAuditFile(FBlueprintAuditor::GetAuditOutputPath(OldPackageName));
+		return true;
 	}
+
+	if (bReauditRequested)
+	{
+		bReauditRequested = false;
+		const int32 Parked = ChangeQueue->NumParked();
+		ChangeQueue->ClearParked();
+		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Re-audit started%s"),
+			Parked > 0 ? *FString::Printf(TEXT(", retrying %d set-aside asset(s)"), Parked) : TEXT(""));
+		StartRun(EStaleCheckRunKind::Reaudit);
+		return true;
+	}
+
+	if (TryProcessReloadRequest())
+	{
+		return true;
+	}
+
+	// Hashing starts after a quiet gap, or the cap; loads wait on their own rule.
+	if (ChangeQueue->IsBatchDue(Now))
+	{
+		StartRun(EStaleCheckRunKind::Incremental);
+	}
+	return true;
+}
+
+bool UBlueprintAuditSubsystem::TryProcessReloadRequest()
+{
+	// The notification's Reload sets bReloadRequested; reloading, requeueing
+	// the dependents and resetting their loaders belong to that stage.
+	bReloadRequested = false;
+	return false;
+}
+
+void UBlueprintAuditSubsystem::RequestReaudit()
+{
+	bReauditRequested = true;
+	if (StaleCheckTickerHandle.IsValid())
+	{
+		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Re-audit queued; it starts when the current audit finishes."));
+	}
+	else
+	{
+		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Re-audit requested."));
+	}
+}
+
+void UBlueprintAuditSubsystem::DeleteAuditIfSourceAbsent(FName Package)
+{
+	if (!StaleCheckWorker::SourceExists(Package.ToString()))
+	{
+		DeleteAuditForPackage(Package, TEXT("source absent"));
+	}
+}
+
+void UBlueprintAuditSubsystem::DeleteAuditForPackage(FName Package, const TCHAR* Why)
+{
+	const FString PackageName = Package.ToString();
+	if (ExternalChange.IsValid())
+	{
+		ExternalChange->ClearDeferral(Package);
+	}
+	if (ChangeQueue.IsValid())
+	{
+		ChangeQueue->Forget(Package);
+	}
+	if (!FAuditFileUtils::IsAuditablePackage(PackageName))
+	{
+		return;
+	}
+	// A write still in flight must not bring the audit back, or create one.
+	if (WriteState.IsValid())
+	{
+		WriteState->BeginGeneration(Package);
+	}
+	const FString AuditPath = FAuditFileUtils::GetAuditOutputPath(PackageName);
+	if (!IFileManager::Get().FileExists(*AuditPath))
+	{
+		return;
+	}
+	FAuditFileUtils::DeleteAuditFile(AuditPath);
+	if (StaleCheckPhase != EStaleCheckPhase::Idle)
+	{
+		++StaleDeletedCount;
+	}
+	UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Deleted the audit of %s (%s)"), *PackageName, Why);
+	UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: deleted(%s)"), *PackageName, Why);
 }
 
 bool UBlueprintAuditSubsystem::StartRun(EStaleCheckRunKind Kind)
@@ -518,8 +681,8 @@ bool UBlueprintAuditSubsystem::StartRun(EStaleCheckRunKind Kind)
 		return false;
 	}
 
-	// Incremental runs check only changed packages, and nothing collects those yet.
-	if (!ensureMsgf(Kind != EStaleCheckRunKind::Incremental, TEXT("Fathom: incremental stale checks are not supported yet")))
+	// Incremental runs take their packages from the change queue.
+	if (!ensure(Kind != EStaleCheckRunKind::Incremental || ChangeQueue.IsValid()))
 	{
 		return false;
 	}
@@ -527,7 +690,22 @@ bool UBlueprintAuditSubsystem::StartRun(EStaleCheckRunKind Kind)
 	RunKind = Kind;
 	RunCancelFlag = MakeShared<std::atomic<bool>>(false);
 	bRunCancelled = false;
+	bRunListBuilt = false;
 	ScannedCount = 0;
+	// Reset here, not at BuildingList, so a run cancelled before its list
+	// reports its own (empty) counts.
+	StaleCheckStartTime = FPlatformTime::Seconds();
+	StaleProcessIndex = 0;
+	StaleReAuditedCount = 0;
+	StaleFailedCount = 0;
+	StaleSkippedCount = 0;
+	StaleDeferredCount = 0;
+	StaleRetryCount = 0;
+	StaleDeletedCount = 0;
+	IncrementalBatchSize = 0;
+	RunDeferredPackages.Reset();
+	RunRetriedPackages.Reset();
+	BenignRelinksAtRunStart = ExternalChange.IsValid() ? ExternalChange->GetNumBenignRelinks() : 0;
 	bYieldingToCompilation = false;
 	CompileYieldStartTime = 0.0;
 	StaleCheckPhase = EStaleCheckPhase::WaitingForRegistry;
@@ -557,7 +735,12 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 	{
 		StaleCheckStartTime = FPlatformTime::Seconds();
 		ResetIdleGateForRun();
+		if (ChangeQueue.IsValid())
+		{
+			ChangeQueue->BeginRunLoadWait();
+		}
 		PackagesSavedDuringRun.Reset();
+		bRunListBuilt = true;
 
 		// Summaries and registry dependencies cached by one run must not outlive it.
 		if (WalkCache.IsValid())
@@ -577,18 +760,34 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		// The registry has finished scanning by this point.
 		FAuditLoadGuard::Initialize(AssetRegistry);
 
-		BuildStaleCheckList(AssetRegistry);
-
-		ScannedCount = StaleCheckEntries.Num();
-		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check Phase 1 complete: %d assets to check"), ScannedCount);
+		FStaleHashJob Job;
+		if (RunKind == EStaleCheckRunKind::Incremental)
+		{
+			BuildIncrementalList(AssetRegistry, Job);
+			ScannedCount = Job.Entries.Num() + Job.GuardOnly.Num();
+			UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Checking %d package(s) changed on disk"), ScannedCount);
+		}
+		else
+		{
+			// Initialize runs once per session, so a Blueprint synced since
+			// with no generated class would otherwise be loaded and assert.
+			if (RunKind == EStaleCheckRunKind::Reaudit)
+			{
+				FAuditLoadGuard::RescanBlueprintsAddOnly(AssetRegistry);
+			}
+			BuildStaleCheckList(AssetRegistry);
+			Job.Entries = MoveTemp(StaleCheckEntries);
+			StaleCheckEntries.Reset();
+			ScannedCount = Job.Entries.Num();
+			UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check Phase 1 complete: %d assets to check"), ScannedCount);
+		}
 
 		// Dispatch Phase 2 to a background thread: hash comparison
 		Phase2Future = Async(EAsyncExecution::ThreadPool,
-			[Entries = MoveTemp(StaleCheckEntries), bCancel = RunCancelFlag.ToSharedRef(), Registry = &AssetRegistry]() mutable
+			[Job = MoveTemp(Job), bCancel = RunCancelFlag.ToSharedRef(), Registry = &AssetRegistry]() mutable
 			{
-				return ComputeStaleEntries(MoveTemp(Entries), MoveTemp(bCancel), Registry);
+				return StaleCheckWorker::ComputeStaleEntries(MoveTemp(Job), MoveTemp(bCancel), Registry);
 			});
-		StaleCheckEntries.Reset();
 
 		StaleCheckPhase = EStaleCheckPhase::BackgroundHash;
 		return true;
@@ -604,20 +803,17 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		FStaleHashResult HashResult = Phase2Future.Get();
 		StaleEntries = MoveTemp(HashResult.StaleEntries);
 		StaleProcessIndex = 0;
-		StaleReAuditedCount = 0;
-		StaleFailedCount = 0;
-		StaleSkippedCount = 0;
-		StaleDeferredCount = 0;
-		StaleRetryCount = 0;
-		RunDeferredPackages.Reset();
-		RunRetriedPackages.Reset();
-		BenignRelinksAtRunStart = ExternalChange.IsValid() ? ExternalChange->GetNumBenignRelinks() : 0;
 		AssetsSinceGC = 0;
 		TickFrameCounter = 0;
 
 		// A partial list must not be processed or swept as if it were complete.
-		if (HashResult.bCancelled)
+		if (HashResult.bCancelled || bRunCancelled)
 		{
+			// Removals must still delete, cancelled or not; the batch is gone.
+			for (const FName Package : HashResult.MissingPackages)
+			{
+				DeleteAuditIfSourceAbsent(Package);
+			}
 			UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check cancelled while hashing"));
 			bRunCancelled = true;
 			StaleEntries.Reset();
@@ -625,7 +821,16 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 			return true;
 		}
 
-		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check Phase 2 complete: %d stale asset(s) to re-audit"), StaleEntries.Num());
+		HandleHashSideResults(FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get(), HashResult);
+
+		if (RunKind == EStaleCheckRunKind::Incremental)
+		{
+			UE_LOG(LogFathomUELink, Log, TEXT("Fathom: %d changed asset(s) to re-audit"), StaleEntries.Num());
+		}
+		else
+		{
+			UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check Phase 2 complete: %d stale asset(s) to re-audit"), StaleEntries.Num());
+		}
 
 		if (StaleEntries.Num() == 0)
 		{
@@ -655,6 +860,30 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		if (ShouldYieldToAssetCompilation())
 		{
 			return true;
+		}
+
+		// Nor while files are still arriving: a sync in progress shows up as
+		// registry events. Loading mid-sync after the cap is contained by the
+		// stat brackets, the tail-tag check and ExpectedHash.
+		if (ChangeQueue.IsValid())
+		{
+			const double Now = FPlatformTime::Seconds();
+			const bool bWasBypassed = ChangeQueue->IsLoadWaitBypassed();
+			if (!ChangeQueue->CanLoad(Now))
+			{
+				if (Now - LastQuietLogTime >= IdleLogIntervalSeconds)
+				{
+					LastQuietLogTime = Now;
+					UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Deferring audit loads, the asset registry reported changes %.1fs ago."),
+						ChangeQueue->SecondsSinceEvent(Now));
+				}
+				return true;
+			}
+			if (!bWasBypassed && ChangeQueue->IsLoadWaitBypassed())
+			{
+				UE_LOG(LogFathomUELink, Log, TEXT("Fathom: The asset registry has not been quiet for %.0fs; loading anyway."),
+					FExternalChangeQueue::LoadQuietCapSeconds);
+			}
 		}
 
 		// Pace one entry every Nth tick. LoadObject is the indivisible hitch unit;
@@ -691,9 +920,23 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 
 		const double Elapsed = FPlatformTime::Seconds() - StaleCheckStartTime;
 		const int32 BenignRelinks = ExternalChange.IsValid() ? ExternalChange->GetNumBenignRelinks() - BenignRelinksAtRunStart : 0;
-		UE_LOG(LogFathomUELink, Display,
-			TEXT("Fathom: Stale check complete: %d scanned, %d queued for re-audit, %d skipped, %d deferred, %d to retry, %d failed in %.2fs (%d benign relink(s))"),
-			ScannedCount, StaleReAuditedCount, StaleSkippedCount, StaleDeferredCount, StaleRetryCount, StaleFailedCount, Elapsed, BenignRelinks);
+		const bool bFullRun = RunKind != EStaleCheckRunKind::Incremental;
+		const bool bQuietIncremental = !bFullRun && StaleReAuditedCount + StaleDeletedCount + StaleDeferredCount == 0;
+		const FString Summary = FString::Printf(
+			TEXT("%d scanned, %d queued for re-audit, %d skipped, %d deferred, %d to retry, %d deleted, %d failed in %.2fs (%d benign relink(s))"),
+			ScannedCount, StaleReAuditedCount, StaleSkippedCount, StaleDeferredCount, StaleRetryCount, StaleDeletedCount, StaleFailedCount,
+			Elapsed, BenignRelinks);
+		const TCHAR* RunName = RunKind == EStaleCheckRunKind::Startup ? TEXT("Stale check")
+			: RunKind == EStaleCheckRunKind::Reaudit ? TEXT("Re-audit") : TEXT("External change re-audit");
+		if (bQuietIncremental)
+		{
+			// A self-save, or a sync of nothing audited: not worth the Output Log.
+			UE_LOG(LogFathomUELink, Log, TEXT("Fathom: %s complete: %s"), RunName, *Summary);
+		}
+		else
+		{
+			UE_LOG(LogFathomUELink, Display, TEXT("Fathom: %s complete: %s"), RunName, *Summary);
+		}
 		if (StaleDeferredCount > 0)
 		{
 			UE_LOG(LogFathomUELink, Display,
@@ -721,17 +964,30 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		LogPackageList(TEXT("Deferred"), RunDeferredPackages);
 		LogPackageList(TEXT("Left to retry"), RunRetriedPackages);
 
-		if (!bRunCancelled)
+		// A cancelled run's list was partial, so nothing is swept. A small
+		// incremental batch is not worth a walk of every audit.
+		if (!bRunCancelled && (bFullRun || IncrementalBatchSize >= IncrementalSweepThreshold))
 		{
 			SweepOrphanedAuditFiles();
+		}
+		if (!bRunCancelled && bFullRun)
+		{
 			AuditWrite::SweepStaleTempFiles(
 				FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Fathom")), FTimespan::FromMinutes(10.0));
 		}
 
 		// Tell the user what was left out, and why. A silently absent audit file
-		// is indistinguishable from a Fathom bug.
-		FAuditLoadGuard::WriteSkipReport();
-		FAuditFileUtils::WriteAuditManifest();
+		// is indistinguishable from a Fathom bug. An incremental run rewrites
+		// both only when the skip set changed.
+		// A run cancelled before its list never initialized the load guard,
+		// and would write an empty report over the last one.
+		const uint32 SkipSetVersion = FAuditLoadGuard::GetSkipSetVersion();
+		if (bRunListBuilt && (bFullRun || SkipSetVersion != WrittenSkipSetVersion))
+		{
+			FAuditLoadGuard::WriteSkipReport();
+			FAuditFileUtils::WriteAuditManifest();
+			WrittenSkipSetVersion = SkipSetVersion;
+		}
 
 		// Clean up state
 		StaleCheckEntries.Empty();
@@ -1006,13 +1262,26 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 		FStaleCheckEntry DiskEntry;
 		const EDiskPackageVerdict Verdict = FStaleCheckClassifier::ClassifyDiskPackage(Entry.Disk->Assets,
 			/*bSourceExists*/ true, RunBlueprintClasses, RunDataAssetClasses, DiskEntry);
-		if (Verdict != EDiskPackageVerdict::Load)
+		switch (Verdict)
 		{
-			// Deleting an audit, or giving up on one, is left to a later run that
-			// sees the change through the registry.
-			NoteRetry(PackageFName, FString::Printf(TEXT("its file on disk is %s"),
-				Verdict == EDiskPackageVerdict::Delete ? TEXT("a redirector") :
-				Verdict == EDiskPackageVerdict::NotAudited ? TEXT("not an audited type") : TEXT("of a class not known yet")));
+		case EDiskPackageVerdict::Load:
+			break;
+		case EDiskPackageVerdict::Delete:
+			// The delete rule: only a redirector (or an absent source) deletes.
+			DeleteAuditForPackage(PackageFName, TEXT("now a redirector"));
+			return;
+		case EDiskPackageVerdict::NotAudited:
+			// Never a delete: on-save audits a wider set than the stale check
+			// classifies. Nothing to load either.
+			++StaleSkippedCount;
+			if (ChangeQueue.IsValid())
+			{
+				ChangeQueue->ClearRetries(PackageFName);
+			}
+			UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: skipped(not-audited)"), *PackageName);
+			return;
+		case EDiskPackageVerdict::Retry:
+			NoteRetry(PackageFName, TEXT("its file on disk has no assets, or a class not known yet"));
 			return;
 		}
 		Entry.SetAsset(DiskEntry.Asset);
@@ -1120,20 +1389,92 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	// The audit is only valid for the file Phase 2 hashed. If the file has
 	// changed since, its stat or the serializer's Hash: line no longer matches
 	// and the write is dropped; a later run picks the asset up again.
+	// Retries reset once the write lands (OnChangeTick), not here: a write
+	// that keeps failing must still park.
 	DispatchWrite(MoveTemp(*Task), Entry.CurrentHash, Entry.SourcePath, PreStat);
 	++StaleReAuditedCount;
-	ExternalChange->ClearRetries(PackageFName);
 	ExternalChange->ClearDeferral(PackageFName);
 	UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: audited"), *PackageName);
 }
 
 void UBlueprintAuditSubsystem::NoteRetry(FName Package, const FString& Reason)
 {
-	const int32 Count = ExternalChange.IsValid() ? ExternalChange->NoteRetry(Package) : 1;
 	++StaleRetryCount;
 	RunRetriedPackages.Add(Package);
-	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Re-audit of %s left for a later run: %s"), *Package.ToString(), *Reason);
-	UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: retry(%d)"), *Package.ToString(), Count);
+	RequeueRetry(Package, Reason);
+}
+
+void UBlueprintAuditSubsystem::RequeueRetry(FName Package, const FString& Reason)
+{
+	if (!ChangeQueue.IsValid())
+	{
+		return;
+	}
+	const FRetryOutcome Outcome = ChangeQueue->NoteRetry(Package, FPlatformTime::Seconds());
+	if (Outcome.bParked)
+	{
+		UE_LOG(LogFathomUELink, Log,
+			TEXT("Fathom: Setting aside the re-audit of %s after %d attempts: %s. A change to the file, or Fathom.Reaudit, tries again."),
+			*Package.ToString(), Outcome.Attempt, *Reason);
+		UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: parked(%s)"), *Package.ToString(), *Reason);
+		return;
+	}
+	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Re-audit of %s left for the next batch: %s"), *Package.ToString(), *Reason);
+	UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: retry(%d)"), *Package.ToString(), Outcome.Attempt);
+}
+
+void UBlueprintAuditSubsystem::BuildIncrementalList(IAssetRegistry& AssetRegistry, FStaleHashJob& OutJob)
+{
+	// A sync can add Blueprint classes, so every batch gets fresh sets.
+	RunBlueprintClasses.Reset();
+	RunDataAssetClasses.Reset();
+	FStaleCheckClassifier::GetClassSets(AssetRegistry, RunBlueprintClasses, RunDataAssetClasses);
+
+	const FExternalChangeBatch Batch = ChangeQueue->TakeBatch();
+	IncrementalBatchSize = Batch.Num();
+	FIncrementalPlan Plan = StaleCheckWorker::PlanIncrementalBatch(Batch,
+		[](const FString& PackageName) { return FAuditFileUtils::IsAuditablePackage(PackageName); });
+
+	for (const FName Package : Plan.SourceAbsent)
+	{
+		DeleteAuditForPackage(Package, TEXT("source absent"));
+	}
+	for (const FName Package : Plan.MapOnly)
+	{
+		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Not re-auditing %s: maps are audited on save only"), *Package.ToString());
+	}
+	OutJob.Entries = MoveTemp(Plan.Entries);
+	OutJob.GuardOnly = MoveTemp(Plan.GuardOnly);
+}
+
+void UBlueprintAuditSubsystem::HandleHashSideResults(IAssetRegistry& AssetRegistry, const FStaleHashResult& Result)
+{
+	for (const FName Package : Result.MissingPackages)
+	{
+		DeleteAuditIfSourceAbsent(Package);
+	}
+	for (const FName Package : Result.FailedReads)
+	{
+		NoteRetry(Package, TEXT("its file could not be read"));
+	}
+
+	// The load guard on what changed files hold now. Initialize saw only the
+	// registry's tags at the time; a synced Blueprint with no generated class
+	// would assert on load. Taints are never removed in-session.
+	for (const FAssetData& Asset : Result.GuardAssets)
+	{
+		FAuditLoadGuard::AddBrokenBlueprintSeed(AssetRegistry, Asset);
+	}
+	for (const FStaleCheckEntry& Entry : StaleEntries)
+	{
+		if (Entry.Disk.IsValid())
+		{
+			for (const FAssetData& Asset : Entry.Disk->Assets)
+			{
+				FAuditLoadGuard::AddBrokenBlueprintSeed(AssetRegistry, Asset);
+			}
+		}
+	}
 }
 
 void UBlueprintAuditSubsystem::ReleaseRunLoaders()
@@ -1312,21 +1653,48 @@ void UBlueprintAuditSubsystem::EndProgressNotification()
 
 void UBlueprintAuditSubsystem::CancelStaleCheck()
 {
-	if (StaleCheckPhase != EStaleCheckPhase::ProcessingStale)
+	// Pending changes go, removals stay: an audit whose source is gone must
+	// still be deleted. Deferrals stay too; they describe resident content.
+	const int32 DroppedChanges = ChangeQueue.IsValid() ? ChangeQueue->ClearChangedKeepRemovals() : 0;
+	const bool bDroppedReaudit = bReauditRequested;
+	bReauditRequested = false;
+
+	const bool bRunActive = StaleCheckTickerHandle.IsValid()
+		&& StaleCheckPhase != EStaleCheckPhase::Idle && StaleCheckPhase != EStaleCheckPhase::Done;
+	if (!bRunActive)
 	{
-		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: No audit in progress to cancel."));
+		if (DroppedChanges > 0 || bDroppedReaudit)
+		{
+			UE_LOG(LogFathomUELink, Display, TEXT("Fathom: No audit in progress; dropped %d queued change(s)%s."),
+				DroppedChanges, bDroppedReaudit ? TEXT(" and the requested re-audit") : TEXT(""));
+		}
+		else
+		{
+			UE_LOG(LogFathomUELink, Display, TEXT("Fathom: No audit in progress to cancel."));
+		}
 		return;
 	}
 
 	UE_LOG(LogFathomUELink, Warning,
-		TEXT("Fathom: Audit cancelled at %d/%d. Remaining assets will be re-checked on next editor launch."),
-		StaleProcessIndex, StaleEntries.Num());
+		TEXT("Fathom: Audit cancelled%s; dropped %d queued change(s). Remaining assets are re-checked on the next editor launch, or by Fathom.Reaudit."),
+		StaleCheckPhase == EStaleCheckPhase::ProcessingStale ? *FString::Printf(TEXT(" at %d/%d"), StaleProcessIndex, StaleEntries.Num()) : TEXT(""),
+		DroppedChanges);
 
-	// Jump to Done rather than tearing the ticker down here: Done writes the skip
-	// report and manifest, and everything already written stays valid because
+	// The hash worker stops at its next file and returns a partial list,
+	// which BackgroundHash sends to Done. Otherwise jump to Done rather than
+	// tearing the ticker down here: Done writes the skip report and manifest
+	// but sweeps nothing, and everything already written stays valid because
 	// staleness is derived per asset from the stored hash.
-	StaleProcessIndex = StaleEntries.Num();
-	StaleCheckPhase = EStaleCheckPhase::Done;
+	bRunCancelled = true;
+	if (RunCancelFlag.IsValid())
+	{
+		*RunCancelFlag = true;
+	}
+	if (StaleCheckPhase != EStaleCheckPhase::BackgroundHash)
+	{
+		StaleProcessIndex = StaleEntries.Num();
+		StaleCheckPhase = EStaleCheckPhase::Done;
+	}
 }
 
 void UBlueprintAuditSubsystem::DispatchWrite(FAuditWriteTask&& Task, const FString& ExpectedHash, const FString& StatSourcePath,
@@ -1470,9 +1838,11 @@ void UBlueprintAuditSubsystem::SweepOrphanedAuditFilesInDir(const FString& BaseD
 			continue;
 		}
 
+		// No registry assets, or no source file: the registry can miss a
+		// removal (the old side of a folder move), so the file decides too.
 		TArray<FAssetData> Assets;
 		AssetRegistry.GetAssetsByPackageName(FName(*PackageName), Assets, true);
-		if (Assets.IsEmpty())
+		if (Assets.IsEmpty() || !StaleCheckWorker::SourceExists(PackageName))
 		{
 			FBlueprintAuditor::DeleteAuditFile(AuditFile);
 			++SweptCount;
