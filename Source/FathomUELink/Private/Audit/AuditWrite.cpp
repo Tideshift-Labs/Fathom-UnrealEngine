@@ -187,6 +187,15 @@ namespace
 	{
 		IFileManager::Get().Delete(*Tmp, false, false, true);
 	}
+
+	/** A superseded write is never requeued: the newer dispatch, or a deletion, owns the package. */
+	void RequeueIfLatest(FAuditWriteState& State, const FAuditWriteContext& Context)
+	{
+		if (State.IsLatestGeneration(Context.Package, Context.Generation))
+		{
+			State.AddRequeue(Context.Package);
+		}
+	}
 }
 
 TOptional<FAuditFileStat> FAuditFileStat::Read(const FString& Path)
@@ -232,6 +241,38 @@ bool FAuditWriteState::IsLatestGeneration(FName Package, uint32 Generation)
 	return Latest == nullptr || *Latest == Generation;
 }
 
+void FAuditWriteState::AddRequeue(FName Package)
+{
+	if (Package.IsNone())
+	{
+		return;
+	}
+	FScopeLock ScopeLock(&GenerationLock);
+	Requeue.AddUnique(Package);
+}
+
+TArray<FName> FAuditWriteState::TakeRequeue()
+{
+	FScopeLock ScopeLock(&GenerationLock);
+	return MoveTemp(Requeue);
+}
+
+void FAuditWriteState::AddLanded(FName Package)
+{
+	if (Package.IsNone())
+	{
+		return;
+	}
+	FScopeLock ScopeLock(&GenerationLock);
+	Landed.AddUnique(Package);
+}
+
+TArray<FName> FAuditWriteState::TakeLanded()
+{
+	FScopeLock ScopeLock(&GenerationLock);
+	return MoveTemp(Landed);
+}
+
 bool AuditWrite::WriteVerified(const FString& Content, const FString& OutputPath, const FAuditWriteContext& Context)
 {
 	FAuditWriteState& State = *Context.State;
@@ -247,6 +288,7 @@ bool AuditWrite::WriteVerified(const FString& Content, const FString& OutputPath
 		&& !FAuditFileUtils::ReadStoredAuditHash(Content).Equals(Context.ExpectedHash, ESearchCase::IgnoreCase))
 	{
 		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Not writing %s: source changed since it was hashed"), *OutputPath);
+		RequeueIfLatest(State, Context);
 		return false;
 	}
 
@@ -254,10 +296,12 @@ bool AuditWrite::WriteVerified(const FString& Content, const FString& OutputPath
 	if (!WriteTempFile(Content, Tmp))
 	{
 		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to write %s"), *Tmp);
+		RequeueIfLatest(State, Context);
 		return false;
 	}
 
 	const TCHAR* Rejection = nullptr;
+	bool bSourceChanged = false;
 	bool bFailed = false;
 	{
 		FScopeLock ScopeLock(&State.WriteLock);
@@ -280,6 +324,7 @@ bool AuditWrite::WriteVerified(const FString& Content, const FString& OutputPath
 			if (Context.Stat.IsSet() && FAuditFileStat::Read(Context.SourcePath) != Context.Stat)
 			{
 				Rejection = TEXT("source changed since it was saved");
+				bSourceChanged = true;
 				break;
 			}
 
@@ -312,9 +357,14 @@ bool AuditWrite::WriteVerified(const FString& Content, const FString& OutputPath
 		{
 			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Not writing %s: %s"), *OutputPath, Rejection);
 		}
+		if (bFailed || bSourceChanged)
+		{
+			RequeueIfLatest(State, Context);
+		}
 		return false;
 	}
 
+	State.AddLanded(Context.Package);
 	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Audit saved to %s"), *OutputPath);
 	return true;
 }

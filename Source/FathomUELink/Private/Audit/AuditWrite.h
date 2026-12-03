@@ -32,6 +32,21 @@ struct FAuditWriteState
 	/** Guarded by GenerationLock. */
 	uint32 NextGeneration = 0;
 
+	/**
+	 * Packages whose write was rejected because the source changed (hash or
+	 * stat) or failed to land, for the game thread to retry. A superseded
+	 * write is never requeued: the newer one owns the package. Guarded by
+	 * GenerationLock.
+	 */
+	TArray<FName> Requeue;
+
+	/**
+	 * Packages whose verified write landed, so the game thread can reset their
+	 * retry counts: a re-audit only counts as successful once its write does,
+	 * or a write that keeps failing would never park. Guarded by GenerationLock.
+	 */
+	TArray<FName> Landed;
+
 	/** Set once Deinitialize gives up waiting on workers. Late workers then write nothing. */
 	std::atomic<bool> bShuttingDown{false};
 
@@ -40,6 +55,15 @@ struct FAuditWriteState
 
 	/** True if Generation is still the latest one issued for Package. */
 	bool IsLatestGeneration(FName Package, uint32 Generation);
+
+	/** Ask the game thread to try Package again. Any thread. */
+	void AddRequeue(FName Package);
+
+	/** Take the requeued packages. Game thread. */
+	TArray<FName> TakeRequeue();
+
+	void AddLanded(FName Package);
+	TArray<FName> TakeLanded();
 };
 
 /** What a verified write checks before it replaces the audit file. */
@@ -69,7 +93,8 @@ namespace AuditWrite
 	/**
 	 * Write Content to a temp file, then check the generation, ExpectedHash and
 	 * Stat and atomically replace OutputPath. Returns false, and leaves
-	 * OutputPath untouched, if any check fails.
+	 * OutputPath untouched, if any check fails. A hash or stat mismatch, or a
+	 * write that fails, requeues the package; a superseded one does not.
 	 */
 	bool WriteVerified(const FString& Content, const FString& OutputPath, const FAuditWriteContext& Context);
 

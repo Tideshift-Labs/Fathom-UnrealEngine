@@ -53,7 +53,8 @@ struct FATHOMUELINK_API FAuditSkipRecord
  *    infinite crash loop, whatever the cause.
  *
  * Call Initialize once per audit run, after the asset registry has finished
- * scanning, then route every load through TryLoadAuditableAsset.
+ * scanning, then route every load through TryLoadAuditableAsset. Packages
+ * found unloadable later in the session are added with AddUnloadableSeed.
  */
 struct FATHOMUELINK_API FAuditLoadGuard
 {
@@ -71,6 +72,32 @@ struct FATHOMUELINK_API FAuditLoadGuard
 	 * treated as loadable so pre-4.20 content is not skipped wholesale.
 	 */
 	static bool IsLoadSafeBlueprintAsset(const FAssetData& AssetData);
+
+	/**
+	 * Add a package that must not be loaded, and taint its transitive hard
+	 * referencers as Initialize does. Never removed in-session: a repaired
+	 * asset stays skipped until the editor restarts. Returns false if the
+	 * package was already unloadable. Game thread.
+	 */
+	static bool AddUnloadableSeed(IAssetRegistry& AssetRegistry, const FString& PackageName,
+		EAuditSkipReason Reason, const FString& Detail);
+
+	/**
+	 * AddUnloadableSeed for a Blueprint asset that IsLoadSafeBlueprintAsset
+	 * rejects, such as one read from disk after a sync. Returns true if it was
+	 * added now.
+	 */
+	static bool AddBrokenBlueprintSeed(IAssetRegistry& AssetRegistry, const FAssetData& AssetData);
+
+	/**
+	 * Initialize's Layer 1 scan again, add-only: every registry Blueprint that
+	 * is now fatal to load becomes a seed. For Fathom.Reaudit, since Initialize
+	 * runs once. Returns the number of seeds added.
+	 */
+	static int32 RescanBlueprintsAddOnly(IAssetRegistry& AssetRegistry);
+
+	/** Changes whenever the skipped or suspect set does, so callers can skip rewriting an unchanged report. */
+	static uint32 GetSkipSetVersion();
 
 	/** True if the package must not be loaded. */
 	static bool IsUnloadable(const FString& PackageName);

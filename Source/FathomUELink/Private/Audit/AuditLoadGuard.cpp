@@ -32,6 +32,9 @@ namespace
 	/** Loadable packages whose registry metadata looks wrong. Reported, not skipped. */
 	TArray<FAuditSkipRecord> SuspectPackages;
 
+	/** Bumped on every change to the sets above, so the skip report is rewritten only when it would differ. */
+	uint32 SkipSetVersion = 0;
+
 	FString GetFathomSavedDir()
 	{
 		return FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Saved") / TEXT("Fathom"));
@@ -123,6 +126,119 @@ namespace
 		return PackageName + TEXT(".") + FPackageName::GetShortName(PackageName);
 	}
 
+	/**
+	 * Taint the transitive hard-referencer closure of Seeds. A hard package
+	 * dependency is loaded together with its referencer, so auditing an
+	 * unrelated asset that hard-references a broken Blueprint dies in exactly
+	 * the same place. Soft references are deliberately not followed: they
+	 * resolve lazily and never crash a load. GuardLock must be held. Returns
+	 * the number of packages tainted.
+	 */
+	int32 TaintHardReferencers(IAssetRegistry& AssetRegistry, TConstArrayView<FString> Seeds)
+	{
+		// Worklist of (package to expand, seed that tainted it). Grown in place;
+		// the index cursor avoids repeatedly reallocating a queue.
+		TArray<TPair<FString, FString>> Pending;
+		Pending.Reserve(Seeds.Num());
+		for (const FString& Seed : Seeds)
+		{
+			Pending.Emplace(Seed, Seed);
+		}
+
+		const UE::AssetRegistry::FDependencyQuery HardOnly(UE::AssetRegistry::EDependencyQuery::Hard);
+
+		int32 TaintedCount = 0;
+		for (int32 Cursor = 0; Cursor < Pending.Num(); ++Cursor)
+		{
+			const FString CurrentPackage = Pending[Cursor].Key;
+			const FString CurrentSeed = Pending[Cursor].Value;
+
+			TArray<FName> Referencers;
+			AssetRegistry.GetReferencers(FName(*CurrentPackage), Referencers,
+				UE::AssetRegistry::EDependencyCategory::Package, HardOnly);
+
+			for (const FName& Referencer : Referencers)
+			{
+				const FString ReferencerPackage = Referencer.ToString();
+				if (UnloadablePackages.Contains(ReferencerPackage))
+				{
+					continue;
+				}
+
+				FAuditSkipRecord Record;
+				Record.PackageName = ReferencerPackage;
+				Record.Reason = EAuditSkipReason::TaintedByHardReference;
+				Record.Detail = FString::Printf(
+					TEXT("Reaches %s through hard references, so loading this also loads that."), *CurrentSeed);
+				UnloadablePackages.Add(ReferencerPackage, MoveTemp(Record));
+				++TaintedCount;
+
+				Pending.Emplace(ReferencerPackage, CurrentSeed);
+			}
+		}
+		if (TaintedCount > 0)
+		{
+			++SkipSetVersion;
+		}
+		return TaintedCount;
+	}
+
+	/** Record a seed. GuardLock must be held. False if the package was already unloadable. */
+	bool AddSeedRecord(const FString& PackageName, EAuditSkipReason Reason, const FString& Detail)
+	{
+		if (UnloadablePackages.Contains(PackageName))
+		{
+			return false;
+		}
+		FAuditSkipRecord Record;
+		Record.PackageName = PackageName;
+		Record.Reason = Reason;
+		Record.Detail = Detail;
+		UnloadablePackages.Add(PackageName, MoveTemp(Record));
+		SeedPackages.AddUnique(PackageName);
+		++SkipSetVersion;
+		return true;
+	}
+
+	const TCHAR* BrokenGeneratedClassDetail()
+	{
+		return TEXT("GeneratedClass tag is None. Loading this asset asserts inside UBlueprint::PostLoad.");
+	}
+
+	void LogBrokenBlueprint(const FString& PackageName)
+	{
+		UE_LOG(LogFathomUELink, Error,
+			TEXT("Fathom: Blueprint %s has no generated class and is fatal to load (UBlueprint::PostLoad asserts). ")
+			TEXT("It and everything that hard-references it will be skipped. Re-save or delete the asset to fix this."),
+			*PackageName);
+	}
+
+	/** Suspect: loads, but has no parent class. GuardLock must be held. */
+	void NoteSuspectIfNoParent(const FAssetData& Asset)
+	{
+		FString ParentClass;
+		if (!Asset.GetTagValue(FBlueprintTags::ParentClassPath, ParentClass))
+		{
+			return;
+		}
+		ParentClass.TrimStartAndEndInline();
+		if (!ParentClass.IsEmpty() && ParentClass != TEXT("None"))
+		{
+			return;
+		}
+		const FString PackageName = Asset.PackageName.ToString();
+		if (SuspectPackages.ContainsByPredicate([&PackageName](const FAuditSkipRecord& R) { return R.PackageName == PackageName; }))
+		{
+			return;
+		}
+		FAuditSkipRecord Record;
+		Record.PackageName = PackageName;
+		Record.Reason = EAuditSkipReason::Suspect;
+		Record.Detail = TEXT("ParentClass tag is None. The asset still loads, but its audit is likely incomplete.");
+		SuspectPackages.Add(MoveTemp(Record));
+		++SkipSetVersion;
+	}
+
 	bool ShouldSkipLoad(const FString& PackageName)
 	{
 		FScopeLock Lock(&GuardLock);
@@ -153,12 +269,8 @@ void FAuditLoadGuard::Initialize(IAssetRegistry& AssetRegistry)
 
 	for (const FString& Package : Quarantined)
 	{
-		FAuditSkipRecord Record;
-		Record.PackageName = Package;
-		Record.Reason = EAuditSkipReason::QuarantinedAfterCrash;
-		Record.Detail = TEXT("A previous editor session died while loading this package.");
-		UnloadablePackages.Add(Package, MoveTemp(Record));
-		SeedPackages.AddUnique(Package);
+		AddSeedRecord(Package, EAuditSkipReason::QuarantinedAfterCrash,
+			TEXT("A previous editor session died while loading this package."));
 	}
 
 	// --- Layer 1: Blueprints the registry already tells us are fatal to load ---
@@ -173,83 +285,21 @@ void FAuditLoadGuard::Initialize(IAssetRegistry& AssetRegistry)
 
 		if (!IsLoadSafeBlueprintAsset(Asset))
 		{
-			UE_LOG(LogFathomUELink, Error,
-				TEXT("Fathom: Blueprint %s has no generated class and is fatal to load (UBlueprint::PostLoad asserts). ")
-				TEXT("It and everything that hard-references it will be skipped. Re-save or delete the asset to fix this."),
-				*PackageName);
-
-			FAuditSkipRecord Record;
-			Record.PackageName = PackageName;
-			Record.Reason = EAuditSkipReason::BrokenGeneratedClass;
-			Record.Detail = TEXT("GeneratedClass tag is None. Loading this asset asserts inside UBlueprint::PostLoad.");
-			UnloadablePackages.Add(PackageName, MoveTemp(Record));
-			SeedPackages.AddUnique(PackageName);
+			LogBrokenBlueprint(PackageName);
+			AddSeedRecord(PackageName, EAuditSkipReason::BrokenGeneratedClass, BrokenGeneratedClassDetail());
 			continue;
 		}
 
 		// Not fatal, but a Blueprint with no parent class is broken in a way that
 		// makes its audit output meaningless. Worth telling the user about.
-		FString ParentClass;
-		if (Asset.GetTagValue(FBlueprintTags::ParentClassPath, ParentClass))
-		{
-			ParentClass.TrimStartAndEndInline();
-			if (ParentClass.IsEmpty() || ParentClass == TEXT("None"))
-			{
-				FAuditSkipRecord Record;
-				Record.PackageName = PackageName;
-				Record.Reason = EAuditSkipReason::Suspect;
-				Record.Detail = TEXT("ParentClass tag is None. The asset still loads, but its audit is likely incomplete.");
-				SuspectPackages.Add(MoveTemp(Record));
-			}
-		}
+		NoteSuspectIfNoParent(Asset);
 	}
 
 	// --- Taint the transitive hard-referencer closure ---
-	// A hard package dependency is loaded together with its referencer, so
-	// auditing an unrelated asset that hard-references a broken Blueprint dies in
-	// exactly the same place. Soft references are deliberately not followed: they
-	// resolve lazily and never crash a load.
 	const int32 SeedCount = SeedPackages.Num();
 	if (SeedCount > 0)
 	{
-		// Worklist of (package to expand, seed that tainted it). Grown in place;
-		// the index cursor avoids repeatedly reallocating a queue.
-		TArray<TPair<FString, FString>> Pending;
-		Pending.Reserve(SeedCount);
-		for (const FString& Seed : SeedPackages)
-		{
-			Pending.Emplace(Seed, Seed);
-		}
-
-		const UE::AssetRegistry::FDependencyQuery HardOnly(UE::AssetRegistry::EDependencyQuery::Hard);
-
-		for (int32 Cursor = 0; Cursor < Pending.Num(); ++Cursor)
-		{
-			const FString CurrentPackage = Pending[Cursor].Key;
-			const FString CurrentSeed = Pending[Cursor].Value;
-
-			TArray<FName> Referencers;
-			AssetRegistry.GetReferencers(FName(*CurrentPackage), Referencers,
-				UE::AssetRegistry::EDependencyCategory::Package, HardOnly);
-
-			for (const FName& Referencer : Referencers)
-			{
-				const FString ReferencerPackage = Referencer.ToString();
-				if (UnloadablePackages.Contains(ReferencerPackage))
-				{
-					continue;
-				}
-
-				FAuditSkipRecord Record;
-				Record.PackageName = ReferencerPackage;
-				Record.Reason = EAuditSkipReason::TaintedByHardReference;
-				Record.Detail = FString::Printf(
-					TEXT("Reaches %s through hard references, so loading this also loads that."), *CurrentSeed);
-				UnloadablePackages.Add(ReferencerPackage, MoveTemp(Record));
-
-				Pending.Emplace(ReferencerPackage, CurrentSeed);
-			}
-		}
+		TaintHardReferencers(AssetRegistry, SeedPackages);
 	}
 
 	const double Elapsed = FPlatformTime::Seconds() - StartTime;
@@ -291,6 +341,64 @@ bool FAuditLoadGuard::IsLoadSafeBlueprintAsset(const FAssetData& AssetData)
 
 	GeneratedClass.TrimStartAndEndInline();
 	return !GeneratedClass.IsEmpty() && GeneratedClass != TEXT("None");
+}
+
+bool FAuditLoadGuard::AddUnloadableSeed(IAssetRegistry& AssetRegistry, const FString& PackageName,
+	EAuditSkipReason Reason, const FString& Detail)
+{
+	FScopeLock Lock(&GuardLock);
+	if (!AddSeedRecord(PackageName, Reason, Detail))
+	{
+		return false;
+	}
+	const int32 TaintedCount = TaintHardReferencers(AssetRegistry, MakeArrayView(&PackageName, 1));
+	UE_LOG(LogFathomUELink, Warning,
+		TEXT("Fathom: %s cannot be safely loaded (%s); it and %d package(s) that hard-reference it are skipped until the editor restarts. See Saved/Fathom/skipped.md."),
+		*PackageName, ToString(Reason), TaintedCount);
+	return true;
+}
+
+bool FAuditLoadGuard::AddBrokenBlueprintSeed(IAssetRegistry& AssetRegistry, const FAssetData& AssetData)
+{
+	if (IsLoadSafeBlueprintAsset(AssetData))
+	{
+		return false;
+	}
+	const FString PackageName = AssetData.PackageName.ToString();
+	if (IsUnloadable(PackageName))
+	{
+		return false;
+	}
+	LogBrokenBlueprint(PackageName);
+	return AddUnloadableSeed(AssetRegistry, PackageName, EAuditSkipReason::BrokenGeneratedClass, BrokenGeneratedClassDetail());
+}
+
+int32 FAuditLoadGuard::RescanBlueprintsAddOnly(IAssetRegistry& AssetRegistry)
+{
+	// Initialize's Layer 1 again, for Blueprints synced since: without it a new
+	// Blueprint with no generated class would be loaded and assert. Nothing is
+	// ever removed in-session.
+	TArray<FAssetData> AllBlueprints;
+	AssetRegistry.GetAssetsByClass(UBlueprint::StaticClass()->GetClassPathName(), AllBlueprints, true);
+
+	int32 Added = 0;
+	for (const FAssetData& Asset : AllBlueprints)
+	{
+		if (!IsLoadSafeBlueprintAsset(Asset))
+		{
+			Added += AddBrokenBlueprintSeed(AssetRegistry, Asset) ? 1 : 0;
+			continue;
+		}
+		FScopeLock Lock(&GuardLock);
+		NoteSuspectIfNoParent(Asset);
+	}
+	return Added;
+}
+
+uint32 FAuditLoadGuard::GetSkipSetVersion()
+{
+	FScopeLock Lock(&GuardLock);
+	return SkipSetVersion;
 }
 
 bool FAuditLoadGuard::IsUnloadable(const FString& PackageName)

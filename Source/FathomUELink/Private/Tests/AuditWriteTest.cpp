@@ -142,7 +142,9 @@ bool FFathomAuditWriteGenerationTest::RunTest(const FString& Parameters)
 	const FAuditWriteContext Newer = MakeContext(State, Package);
 
 	TestTrue(TEXT("Newer generation writes"), AuditWrite::WriteVerified(TEXT("newer"), Out, Newer));
+	TestTrue(TEXT("A landed write is reported"), State->TakeLanded().Contains(Package));
 	TestFalse(TEXT("Older generation is rejected"), AuditWrite::WriteVerified(TEXT("older"), Out, Older));
+	TestTrue(TEXT("A superseded write is not requeued"), State->TakeRequeue().IsEmpty());
 	TestEqual(TEXT("Newer content survives"), ReadAll(Out), FString(TEXT("newer")));
 	TestEqual(TEXT("No temp files left"), CountTempFiles(Dir), 0);
 
@@ -175,6 +177,9 @@ bool FFathomAuditWriteExpectedHashTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("Content without a Hash: line is rejected"), AuditWrite::WriteVerified(TEXT("# Asset\nbody\n"), Out, Ctx));
 		TestFalse(TEXT("Nothing written on mismatch"), IFileManager::Get().FileExists(*Out));
 		TestEqual(TEXT("No temp file on mismatch"), CountTempFiles(Dir), 0);
+		const TArray<FName> Requeued = State->TakeRequeue();
+		TestTrue(TEXT("A hash mismatch is requeued, once per package"), Requeued.Num() == 1 && Requeued[0] == Package);
+		TestTrue(TEXT("Nothing landed"), State->TakeLanded().IsEmpty());
 	}
 	{
 		FAuditWriteContext Ctx = MakeContext(State, Package);
