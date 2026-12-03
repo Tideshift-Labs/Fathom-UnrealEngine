@@ -107,27 +107,25 @@ void FFathomUELinkStateTreeModule::StartupModule()
 		return Task;
 	};
 
-	// --- BuildStaleCheckList: add StateTree entries to stale check ---
-	Ext.BuildStaleCheckList = [](IAssetRegistry& AssetRegistry, TArray<FStaleCheckEntry>& OutEntries)
+	// --- GatherStaleCheckCandidates: StateTrees for the stale check ---
+	Ext.GatherStaleCheckCandidates = [](IAssetRegistry& AssetRegistry, TArray<FAssetData>& OutCandidates)
 	{
 		TArray<FAssetData> AllStateTrees;
 		AssetRegistry.GetAssetsByClass(UStateTree::StaticClass()->GetClassPathName(), AllStateTrees, false);
+		OutCandidates.Append(MoveTemp(AllStateTrees));
+	};
 
-		for (const FAssetData& Asset : AllStateTrees)
+	// --- MakeStaleCheckEntry: classify a StateTree for the stale check ---
+	Ext.MakeStaleCheckEntry = [](const FAssetData& Asset, FStaleCheckEntry& OutEntry) -> bool
+	{
+		// Exact class, matching GatherStaleCheckCandidates.
+		if (Asset.AssetClassPath != UStateTree::StaticClass()->GetClassPathName()
+			|| !Asset.PackageName.ToString().StartsWith(TEXT("/Game/")))
 		{
-			const FString PackageName = Asset.PackageName.ToString();
-			if (!PackageName.StartsWith(TEXT("/Game/")))
-			{
-				continue;
-			}
-
-			FStaleCheckEntry Entry;
-			Entry.PackageName = PackageName;
-			Entry.SourcePath = FAuditFileUtils::GetSourceFilePath(PackageName);
-			Entry.AuditPath = FAuditFileUtils::GetAuditOutputPath(PackageName);
-			Entry.AssetType = EAuditAssetType::StateTree;
-			OutEntries.Add(MoveTemp(Entry));
+			return false;
 		}
+		OutEntry = FStaleCheckEntry::FromAsset(Asset, EAuditAssetType::StateTree);
+		return true;
 	};
 
 	// --- ReAuditStaleEntry: re-audit a stale StateTree ---
@@ -138,7 +136,7 @@ void FFathomUELinkStateTreeModule::StartupModule()
 			return {};
 		}
 
-		UStateTree* ST = Cast<UStateTree>(FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.PackageName));
+		UStateTree* ST = Cast<UStateTree>(FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.Asset));
 		if (!ST)
 		{
 			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load StateTree %s for re-audit"), *StaleEntry.PackageName);
@@ -163,6 +161,9 @@ void FFathomUELinkStateTreeModule::StartupModule()
 	{
 		return AssetData.IsInstanceOf(UStateTree::StaticClass());
 	};
+
+	// StateTrees reference other StateTrees as linked assets.
+	Ext.WitnessClasses = { UStateTree::StaticClass() };
 
 	FAuditExtensionRegistry::Get().RegisterExtension(MoveTemp(Ext));
 #endif // FATHOM_STATETREE_AUDIT_SUPPORTED

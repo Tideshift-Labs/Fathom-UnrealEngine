@@ -73,6 +73,13 @@ namespace
 			OutAssets.Append(MoveTemp(ClassAssets));
 		}
 	}
+
+	/** Exact classes, matching GetAllPCGAssets, so a subclass is not audited by one path and skipped by the other. */
+	bool IsAuditedPCGClass(const FTopLevelAssetPath& ClassPath)
+	{
+		return ClassPath == UPCGGraph::StaticClass()->GetClassPathName()
+			|| ClassPath == UPCGGraphInstance::StaticClass()->GetClassPathName();
+	}
 }
 
 void FFathomUELinkPCGModule::StartupModule()
@@ -136,27 +143,21 @@ void FFathomUELinkPCGModule::StartupModule()
 		return MakePCGWriteTask(Object);
 	};
 
-	// --- BuildStaleCheckList: add PCG entries to stale check ---
-	Ext.BuildStaleCheckList = [](IAssetRegistry& AssetRegistry, TArray<FStaleCheckEntry>& OutEntries)
+	// --- GatherStaleCheckCandidates: PCG assets for the stale check ---
+	Ext.GatherStaleCheckCandidates = [](IAssetRegistry& AssetRegistry, TArray<FAssetData>& OutCandidates)
 	{
-		TArray<FAssetData> AllPCGAssets;
-		GetAllPCGAssets(AssetRegistry, AllPCGAssets);
+		GetAllPCGAssets(AssetRegistry, OutCandidates);
+	};
 
-		for (const FAssetData& Asset : AllPCGAssets)
+	// --- MakeStaleCheckEntry: classify a PCG asset for the stale check ---
+	Ext.MakeStaleCheckEntry = [](const FAssetData& Asset, FStaleCheckEntry& OutEntry) -> bool
+	{
+		if (!IsAuditedPCGClass(Asset.AssetClassPath) || !Asset.PackageName.ToString().StartsWith(TEXT("/Game/")))
 		{
-			const FString PackageName = Asset.PackageName.ToString();
-			if (!PackageName.StartsWith(TEXT("/Game/")))
-			{
-				continue;
-			}
-
-			FStaleCheckEntry Entry;
-			Entry.PackageName = PackageName;
-			Entry.SourcePath = FAuditFileUtils::GetSourceFilePath(PackageName);
-			Entry.AuditPath = FAuditFileUtils::GetAuditOutputPath(PackageName);
-			Entry.AssetType = EAuditAssetType::PCG;
-			OutEntries.Add(MoveTemp(Entry));
+			return false;
 		}
+		OutEntry = FStaleCheckEntry::FromAsset(Asset, EAuditAssetType::PCG);
+		return true;
 	};
 
 	// --- ReAuditStaleEntry: re-audit a stale PCG asset ---
@@ -167,7 +168,7 @@ void FFathomUELinkPCGModule::StartupModule()
 			return {};
 		}
 
-		UObject* Loaded = FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.PackageName);
+		UObject* Loaded = FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.Asset);
 		if (!Loaded)
 		{
 			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load PCG asset %s for re-audit"), *StaleEntry.PackageName);
@@ -183,6 +184,9 @@ void FFathomUELinkPCGModule::StartupModule()
 		return AssetData.IsInstanceOf(UPCGGraph::StaticClass())
 			|| AssetData.IsInstanceOf(UPCGGraphInstance::StaticClass());
 	};
+
+	// Instances copy their parent graph's parameters on load.
+	Ext.WitnessClasses = { UPCGGraphInterface::StaticClass() };
 
 	FAuditExtensionRegistry::Get().RegisterExtension(MoveTemp(Ext));
 }

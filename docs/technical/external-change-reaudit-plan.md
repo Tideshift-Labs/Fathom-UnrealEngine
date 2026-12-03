@@ -255,6 +255,20 @@ This mirrors the engine's own source control path (`SourceControlHelpers.cpp:113
 - `ComputeStaleEntries` becomes a free function and checks an atomic cancel flag per file.
 - Entries are deduped by package; this may change the Phase 1 count.
 
+**As implemented (PR4).** Departures from the design above:
+
+- Extensions no longer append entries. Their `BuildStaleCheckList` became `GatherStaleCheckCandidates(IAssetRegistry&, TArray<FAssetData>&)`, which only lists candidates; every candidate then goes through the classifier. Core cannot find extension assets itself: `UPCGGraphInterface` derives from `UObject`, not `UDataAsset`.
+- Classifier step 2: the first extension whose `MakeStaleCheckEntry` accepts the asset wins; otherwise any extension whose `IsHandledAsset` is true stops the DataAsset fallback.
+- Steps 1 and 3 use `IsAuditablePackage` (`/Game/` plus project plugins), as before. The extensions' `MakeStaleCheckEntry` keep their stricter `/Game/`-only filter and their exact-class match.
+- Non-Blueprint native types match the exact class, as the old non-recursive queries did. So `UCompositeDataTable` still gets no startup entry, although on-save audits it. This inconsistency predates PR4 and is kept.
+- The class sets come from `GetDerivedClassNames` (`FStaleCheckClassifier::GetClassSets`), the same expansion that recursive `GetAssetsByClass` uses. Candidates come from the same per-type queries, in the same order.
+- Dedupe keeps the first-seen position. Ranking: `IsUAsset`, then `IsTopLevelAsset`, then first seen. Only auditable entries compete, which matches `OnPackageSaved`'s fallback to the first auditable asset.
+- `FStaleCheckEntry::FromAsset(FAssetData, EAuditAssetType)` (exported) fills the package, source and audit paths for core and extensions alike.
+- `StartRun(Incremental)` is rejected with an `ensure` until PR5 gives it an entry source. `Reaudit` runs the same flow as `Startup`, but nothing calls it yet.
+- `ComputeStaleEntries` returns the entries found so far when cancelled. Only `Deinitialize` sets the flag. `Fathom.CancelAudit` is unchanged and still acts only during `ProcessingStale`.
+- `TryLoadAuditableAsset(const FString&)` remains, for the commandlet's single-asset `-AssetPath` mode (out of scope). The subsystem and extensions load only by `FAssetData`.
+- The load-guard "Excluding N of M" percentage is now based on the deduped count.
+
 ### PR5: the feature
 
 PR5 ships together with PR3b, as one PR or several that are never released separately.

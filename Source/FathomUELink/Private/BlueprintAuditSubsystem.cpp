@@ -16,6 +16,7 @@
 #include "Audit/AuditLoadGuard.h"
 #include "Audit/AuditWrite.h"
 #include "Audit/MaterialAuditor.h"
+#include "Audit/StaleCheckClassifier.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstance.h"
 #include "Materials/MaterialInstanceConstant.h"
@@ -123,6 +124,46 @@ namespace
 
 		return {};
 	}
+
+	/**
+	 * Phase 2, on a worker: the entries whose source hash differs from the
+	 * hash stored in their audit. Takes everything by value so it shares nothing
+	 * with the subsystem. Stops at the next file once bCancel is set, returning
+	 * what it found so far.
+	 */
+	TArray<FStaleCheckEntry> ComputeStaleEntries(TArray<FStaleCheckEntry> Entries, TSharedRef<std::atomic<bool>> bCancel)
+	{
+		TArray<FStaleCheckEntry> StaleResults;
+
+		for (FStaleCheckEntry& Entry : Entries)
+		{
+			if (bCancel->load(std::memory_order_relaxed))
+			{
+				UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Stale check hashing cancelled"));
+				break;
+			}
+
+			if (Entry.SourcePath.IsEmpty())
+			{
+				continue;
+			}
+
+			const FString CurrentHash = FBlueprintAuditor::ComputeFileHash(Entry.SourcePath);
+			if (CurrentHash.IsEmpty())
+			{
+				continue;
+			}
+
+			const FString StoredHash = FAuditFileUtils::ReadStoredAuditHashFromFile(Entry.AuditPath);
+			if (CurrentHash != StoredHash)
+			{
+				Entry.CurrentHash = CurrentHash;
+				StaleResults.Add(MoveTemp(Entry));
+			}
+		}
+
+		return StaleResults;
+	}
 }
 
 void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -146,10 +187,7 @@ void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	AssetRegistry.OnAssetRemoved().AddUObject(this, &UBlueprintAuditSubsystem::OnAssetRemoved);
 	AssetRegistry.OnAssetRenamed().AddUObject(this, &UBlueprintAuditSubsystem::OnAssetRenamed);
 
-	// Schedule the stale-check state machine
-	StaleCheckPhase = EStaleCheckPhase::WaitingForRegistry;
-	StaleCheckTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
-		FTickerDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::OnStaleCheckTick));
+	StartRun(EStaleCheckRunKind::Startup);
 
 	// The audit no longer blocks the editor, so there is no modal to cancel from.
 	// This is the escape hatch for anyone who wants the remainder deferred to the
@@ -171,6 +209,12 @@ void UBlueprintAuditSubsystem::Deinitialize()
 	{
 		FTSTicker::GetCoreTicker().RemoveTicker(StaleCheckTickerHandle);
 		StaleCheckTickerHandle.Reset();
+	}
+
+	// Stop Phase 2 hashing at the next file instead of waiting for all of it.
+	if (RunCancelFlag.IsValid())
+	{
+		*RunCancelFlag = true;
 	}
 
 	// 2. Remove event delegates (prevents new OnPackageSaved calls)
@@ -391,6 +435,28 @@ void UBlueprintAuditSubsystem::OnAssetRenamed(const FAssetData& AssetData, const
 	}
 }
 
+bool UBlueprintAuditSubsystem::StartRun(EStaleCheckRunKind Kind)
+{
+	if (StaleCheckTickerHandle.IsValid())
+	{
+		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Not starting a stale check, one is already running"));
+		return false;
+	}
+
+	// Incremental runs check only changed packages, and nothing collects those yet.
+	if (!ensureMsgf(Kind != EStaleCheckRunKind::Incremental, TEXT("Fathom: incremental stale checks are not supported yet")))
+	{
+		return false;
+	}
+
+	RunKind = Kind;
+	RunCancelFlag = MakeShared<std::atomic<bool>>(false);
+	StaleCheckPhase = EStaleCheckPhase::WaitingForRegistry;
+	StaleCheckTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+		FTickerDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::OnStaleCheckTick));
+	return true;
+}
+
 bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 {
 	switch (StaleCheckPhase)
@@ -415,234 +481,21 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		PackagesSavedDuringRun.Reset();
 
 		IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
-		StaleCheckEntries.Reset();
 
 		// Decide, before anything is loaded, which packages are fatal to touch.
 		// The registry has finished scanning by this point.
 		FAuditLoadGuard::Initialize(AssetRegistry);
 
-		// Blueprints
-		{
-			TArray<FAssetData> AllBlueprints;
-			AssetRegistry.GetAssetsByClass(UBlueprint::StaticClass()->GetClassPathName(), AllBlueprints, true);
-
-			for (const FAssetData& Asset : AllBlueprints)
-			{
-				const FString PackageName = Asset.PackageName.ToString();
-				if (!FAuditFileUtils::IsAuditablePackage(PackageName))
-				{
-					continue;
-				}
-
-				if (!FBlueprintAuditor::IsSupportedBlueprintClass(Asset.AssetClassPath))
-				{
-					UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Skipping unsupported Blueprint class %s (%s)"),
-						*PackageName, *Asset.AssetClassPath.ToString());
-					continue;
-				}
-
-				FStaleCheckEntry Entry;
-				Entry.PackageName = PackageName;
-				Entry.SourcePath = FBlueprintAuditor::GetSourceFilePath(PackageName);
-				Entry.AuditPath = FBlueprintAuditor::GetAuditOutputPath(PackageName);
-				Entry.AssetType = EAuditAssetType::Blueprint;
-				StaleCheckEntries.Add(MoveTemp(Entry));
-			}
-		}
-
-		// DataTables
-		{
-			TArray<FAssetData> AllDataTables;
-			AssetRegistry.GetAssetsByClass(UDataTable::StaticClass()->GetClassPathName(), AllDataTables, false);
-
-			for (const FAssetData& Asset : AllDataTables)
-			{
-				const FString PackageName = Asset.PackageName.ToString();
-				if (!FAuditFileUtils::IsAuditablePackage(PackageName))
-				{
-					continue;
-				}
-
-				FStaleCheckEntry Entry;
-				Entry.PackageName = PackageName;
-				Entry.SourcePath = FBlueprintAuditor::GetSourceFilePath(PackageName);
-				Entry.AuditPath = FBlueprintAuditor::GetAuditOutputPath(PackageName);
-				Entry.AssetType = EAuditAssetType::DataTable;
-				StaleCheckEntries.Add(MoveTemp(Entry));
-			}
-		}
-
-		// DataAssets
-		{
-			TArray<FAssetData> AllDataAssets;
-			AssetRegistry.GetAssetsByClass(UDataAsset::StaticClass()->GetClassPathName(), AllDataAssets, true);
-
-			const auto& Extensions = FAuditExtensionRegistry::Get().GetExtensions();
-
-			for (const FAssetData& Asset : AllDataAssets)
-			{
-				const FString PackageName = Asset.PackageName.ToString();
-				if (!FAuditFileUtils::IsAuditablePackage(PackageName))
-				{
-					continue;
-				}
-
-				// Skip assets handled by extension auditors (e.g. StateTree inherits UDataAsset)
-				bool bHandledByExtension = false;
-				for (const auto& Ext : Extensions)
-				{
-					if (Ext.IsHandledAsset && Ext.IsHandledAsset(Asset))
-					{
-						bHandledByExtension = true;
-						break;
-					}
-				}
-				if (bHandledByExtension)
-				{
-					continue;
-				}
-
-				FStaleCheckEntry Entry;
-				Entry.PackageName = PackageName;
-				Entry.SourcePath = FBlueprintAuditor::GetSourceFilePath(PackageName);
-				Entry.AuditPath = FBlueprintAuditor::GetAuditOutputPath(PackageName);
-				Entry.AssetType = EAuditAssetType::DataAsset;
-				StaleCheckEntries.Add(MoveTemp(Entry));
-			}
-		}
-
-		// UserDefinedStructs
-		{
-			TArray<FAssetData> AllStructs;
-			AssetRegistry.GetAssetsByClass(UUserDefinedStruct::StaticClass()->GetClassPathName(), AllStructs, false);
-
-			for (const FAssetData& Asset : AllStructs)
-			{
-				const FString PackageName = Asset.PackageName.ToString();
-				if (!FAuditFileUtils::IsAuditablePackage(PackageName))
-				{
-					continue;
-				}
-
-				FStaleCheckEntry Entry;
-				Entry.PackageName = PackageName;
-				Entry.SourcePath = FBlueprintAuditor::GetSourceFilePath(PackageName);
-				Entry.AuditPath = FBlueprintAuditor::GetAuditOutputPath(PackageName);
-				Entry.AssetType = EAuditAssetType::UserDefinedStruct;
-				StaleCheckEntries.Add(MoveTemp(Entry));
-			}
-		}
-
-		// Materials
-		{
-			TArray<FAssetData> AllMaterials;
-			AssetRegistry.GetAssetsByClass(UMaterial::StaticClass()->GetClassPathName(), AllMaterials, false);
-
-			for (const FAssetData& Asset : AllMaterials)
-			{
-				const FString PackageName = Asset.PackageName.ToString();
-				if (!FAuditFileUtils::IsAuditablePackage(PackageName))
-				{
-					continue;
-				}
-
-				FStaleCheckEntry Entry;
-				Entry.PackageName = PackageName;
-				Entry.SourcePath = FBlueprintAuditor::GetSourceFilePath(PackageName);
-				Entry.AuditPath = FBlueprintAuditor::GetAuditOutputPath(PackageName);
-				Entry.AssetType = EAuditAssetType::Material;
-				StaleCheckEntries.Add(MoveTemp(Entry));
-			}
-		}
-
-		// Material Instances
-		{
-			TArray<FAssetData> AllMaterialInstances;
-			AssetRegistry.GetAssetsByClass(UMaterialInstanceConstant::StaticClass()->GetClassPathName(), AllMaterialInstances, false);
-
-			for (const FAssetData& Asset : AllMaterialInstances)
-			{
-				const FString PackageName = Asset.PackageName.ToString();
-				if (!FAuditFileUtils::IsAuditablePackage(PackageName))
-				{
-					continue;
-				}
-
-				FStaleCheckEntry Entry;
-				Entry.PackageName = PackageName;
-				Entry.SourcePath = FBlueprintAuditor::GetSourceFilePath(PackageName);
-				Entry.AuditPath = FBlueprintAuditor::GetAuditOutputPath(PackageName);
-				Entry.AssetType = EAuditAssetType::Material;
-				StaleCheckEntries.Add(MoveTemp(Entry));
-			}
-		}
-
-		// BehaviorTrees
-		{
-			TArray<FAssetData> AllBTs;
-			AssetRegistry.GetAssetsByClass(UBehaviorTree::StaticClass()->GetClassPathName(), AllBTs, false);
-
-			for (const FAssetData& Asset : AllBTs)
-			{
-				const FString PackageName = Asset.PackageName.ToString();
-				if (!FAuditFileUtils::IsAuditablePackage(PackageName))
-				{
-					continue;
-				}
-
-				FStaleCheckEntry Entry;
-				Entry.PackageName = PackageName;
-				Entry.SourcePath = FBlueprintAuditor::GetSourceFilePath(PackageName);
-				Entry.AuditPath = FBlueprintAuditor::GetAuditOutputPath(PackageName);
-				Entry.AssetType = EAuditAssetType::BehaviorTree;
-				StaleCheckEntries.Add(MoveTemp(Entry));
-			}
-		}
-
-		// Extension auditors (e.g. StateTree)
-		for (const auto& Ext : FAuditExtensionRegistry::Get().GetExtensions())
-		{
-			if (Ext.BuildStaleCheckList)
-			{
-				Ext.BuildStaleCheckList(AssetRegistry, StaleCheckEntries);
-			}
-		}
-
-		// Filter once, after extensions have contributed, so every auditor is
-		// covered whether or not it checked for itself.
-		FilterUnloadableStaleEntries();
+		BuildStaleCheckList(AssetRegistry);
 
 		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check Phase 1 complete: %d assets to check"), StaleCheckEntries.Num());
 
 		// Dispatch Phase 2 to a background thread: hash comparison
-		TArray<FStaleCheckEntry> EntriesCopy = StaleCheckEntries;
-		Phase2Future = Async(EAsyncExecution::ThreadPool, [Entries = MoveTemp(EntriesCopy)]() -> TArray<FStaleCheckEntry>
-		{
-			TArray<FStaleCheckEntry> StaleResults;
-
-			for (const FStaleCheckEntry& Entry : Entries)
+		Phase2Future = Async(EAsyncExecution::ThreadPool,
+			[Entries = StaleCheckEntries, bCancel = RunCancelFlag.ToSharedRef()]() mutable
 			{
-				if (Entry.SourcePath.IsEmpty())
-				{
-					continue;
-				}
-
-				const FString CurrentHash = FBlueprintAuditor::ComputeFileHash(Entry.SourcePath);
-				if (CurrentHash.IsEmpty())
-				{
-					continue;
-				}
-
-				const FString StoredHash = FAuditFileUtils::ReadStoredAuditHashFromFile(Entry.AuditPath);
-				if (CurrentHash != StoredHash)
-				{
-					FStaleCheckEntry& Stale = StaleResults.Add_GetRef(Entry);
-					Stale.CurrentHash = CurrentHash;
-				}
-			}
-
-			return StaleResults;
-		});
+				return ComputeStaleEntries(MoveTemp(Entries), MoveTemp(bCancel));
+			});
 
 		StaleCheckPhase = EStaleCheckPhase::BackgroundHash;
 		return true;
@@ -865,6 +718,70 @@ double UBlueprintAuditSubsystem::GetMaxIdleWaitSeconds()
 	return Override > 0.0f ? static_cast<double>(Override) : DefaultMaxIdleWaitSeconds;
 }
 
+void UBlueprintAuditSubsystem::BuildStaleCheckList(IAssetRegistry& AssetRegistry)
+{
+	StaleCheckEntries.Reset();
+
+	TSet<FTopLevelAssetPath> BlueprintClasses;
+	TSet<FTopLevelAssetPath> DataAssetClasses;
+	FStaleCheckClassifier::GetClassSets(AssetRegistry, BlueprintClasses, DataAssetClasses);
+
+	// The candidates are the same per-type queries the list has always used, in
+	// the same order; the classifier makes every decision.
+	TArray<FAssetData> Candidates;
+	const auto AddByClass = [&AssetRegistry, &Candidates](const UClass* Class, bool bSearchSubClasses)
+	{
+		TArray<FAssetData> ClassAssets;
+		AssetRegistry.GetAssetsByClass(Class->GetClassPathName(), ClassAssets, bSearchSubClasses);
+		Candidates.Append(MoveTemp(ClassAssets));
+	};
+	AddByClass(UBlueprint::StaticClass(), true);
+	AddByClass(UDataTable::StaticClass(), false);
+	AddByClass(UDataAsset::StaticClass(), true);
+	AddByClass(UUserDefinedStruct::StaticClass(), false);
+	AddByClass(UMaterial::StaticClass(), false);
+	AddByClass(UMaterialInstanceConstant::StaticClass(), false);
+	AddByClass(UBehaviorTree::StaticClass(), false);
+
+	for (const FAuditExtensionRegistry::FExtension& Ext : FAuditExtensionRegistry::Get().GetExtensions())
+	{
+		if (Ext.GatherStaleCheckCandidates)
+		{
+			Ext.GatherStaleCheckCandidates(AssetRegistry, Candidates);
+		}
+	}
+
+	// An extension type can also be a DataAsset, so the same asset can be a
+	// candidate twice.
+	TSet<FSoftObjectPath> Seen;
+	Seen.Reserve(Candidates.Num());
+	for (const FAssetData& Asset : Candidates)
+	{
+		bool bAlreadySeen = false;
+		Seen.Add(Asset.GetSoftObjectPath(), &bAlreadySeen);
+		if (bAlreadySeen)
+		{
+			continue;
+		}
+
+		FStaleCheckEntry Entry;
+		if (FStaleCheckClassifier::TryMakeEntry(Asset, BlueprintClasses, DataAssetClasses, Entry))
+		{
+			StaleCheckEntries.Add(MoveTemp(Entry));
+		}
+	}
+
+	const int32 DuplicateCount = FStaleCheckClassifier::DedupeByPackage(StaleCheckEntries);
+	if (DuplicateCount > 0)
+	{
+		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: %d asset(s) share a package with another; one audit per package"), DuplicateCount);
+	}
+
+	// Filter once, after extensions have contributed, so every auditor is
+	// covered whether or not it checked for itself.
+	FilterUnloadableStaleEntries();
+}
+
 void UBlueprintAuditSubsystem::FilterUnloadableStaleEntries()
 {
 	const int32 BeforeCount = StaleCheckEntries.Num();
@@ -928,7 +845,7 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 	case EAuditAssetType::Material:
 	case EAuditAssetType::BehaviorTree:
 	{
-		UObject* Loaded = FAuditLoadGuard::TryLoadAuditableAsset(PackageName);
+		UObject* Loaded = FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.Asset);
 		if (!Loaded)
 		{
 			++StaleFailedCount;

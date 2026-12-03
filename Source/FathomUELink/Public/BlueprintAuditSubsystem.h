@@ -1,14 +1,19 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AssetRegistry/AssetData.h"
 #include "Async/Future.h"
 #include "Containers/Ticker.h"
 #include "EditorSubsystem.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "BlueprintAuditor.h"
 #include "Audit/AuditExtensionRegistry.h"
+
+#include <atomic>
+
 #include "BlueprintAuditSubsystem.generated.h"
 
+class IAssetRegistry;
 class IConsoleObject;
 struct FAuditWriteState;
 
@@ -21,6 +26,19 @@ enum class EStaleCheckPhase : uint8
 	BackgroundHash,
 	ProcessingStale,
 	Done
+};
+
+/** What started a stale-check run. Every run starts through StartRun. */
+enum class EStaleCheckRunKind : uint8
+{
+	/** The full check after editor startup. */
+	Startup,
+
+	/** A full check requested in session. */
+	Reaudit,
+
+	/** A check of packages changed on disk in session. */
+	Incremental
 };
 
 /** The type of asset being audited. */
@@ -40,6 +58,12 @@ enum class EAuditAssetType : uint8
 /** Per-entry data collected in Phase 1, consumed in Phase 2/3. */
 struct FStaleCheckEntry
 {
+	/**
+	 * The registry asset to load, by its own object path. Building the path from
+	 * the package's short name fails for a file renamed outside the editor.
+	 */
+	FAssetData Asset;
+
 	FString PackageName;
 	FString SourcePath;
 	FString AuditPath;
@@ -47,6 +71,12 @@ struct FStaleCheckEntry
 
 	/** Set by Phase 2: the source hash this entry was found stale against. */
 	FString CurrentHash;
+
+	/** Re-audit even when the stored hash matches. No run sets it yet. */
+	bool bForce = false;
+
+	/** An entry for a registry asset, with its package, source and audit paths filled in. */
+	static FATHOMUELINK_API FStaleCheckEntry FromAsset(const FAssetData& InAsset, EAuditAssetType InAssetType);
 };
 
 /**
@@ -77,8 +107,20 @@ private:
 	/** Delete the old-path audit file when a Blueprint asset is renamed or moved. */
 	void OnAssetRenamed(const FAssetData& AssetData, const FString& OldObjectPath);
 
+	/**
+	 * Start a stale-check run and register its ticker. The only place a run
+	 * starts. Returns false if a run is already in progress.
+	 */
+	bool StartRun(EStaleCheckRunKind Kind);
+
 	/** Ticker callback: drives the stale check state machine. */
 	bool OnStaleCheckTick(float DeltaTime);
+
+	/**
+	 * Phase 1: classify the registry's candidate assets into StaleCheckEntries,
+	 * one per package, then drop packages that cannot be safely loaded.
+	 */
+	void BuildStaleCheckList(IAssetRegistry& AssetRegistry);
 
 	/**
 	 * Drop every stale entry whose package cannot be safely loaded, after the
@@ -185,7 +227,11 @@ private:
 	FTSTicker::FDelegateHandle StaleCheckTickerHandle;
 
 	// --- Stale check state machine ---
-	EStaleCheckPhase StaleCheckPhase = EStaleCheckPhase::WaitingForRegistry;
+	EStaleCheckPhase StaleCheckPhase = EStaleCheckPhase::Idle;
+	EStaleCheckRunKind RunKind = EStaleCheckRunKind::Startup;
+
+	/** Set to stop the current run's Phase 2 hashing at the next file. Fresh per run. */
+	TSharedPtr<std::atomic<bool>> RunCancelFlag;
 	TArray<FStaleCheckEntry> StaleCheckEntries;
 	TArray<FStaleCheckEntry> StaleEntries;
 	int32 StaleProcessIndex = 0;
