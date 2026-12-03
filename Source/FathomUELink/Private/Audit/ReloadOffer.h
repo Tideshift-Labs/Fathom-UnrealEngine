@@ -13,6 +13,14 @@ struct FReloadCandidateFacts
 	bool bDirty = false;
 
 	/**
+	 * Safe to reload in place: under /Game or a project plugin's content, with
+	 * a file on disk, not compiled in, holding no rooted object (engine
+	 * statics such as default materials point at those), and no map, world or
+	 * level. Anything else is never offered.
+	 */
+	bool bReloadable = false;
+
+	/**
 	 * The file on disk was read and every asset in it passes
 	 * FAuditLoadGuard::IsLoadSafeBlueprintAsset, and the load guard does not
 	 * list the package. Unset: not read for the file's current stat yet.
@@ -38,6 +46,12 @@ struct FReloadOffer
 	/** Distinct clean blocking packages whose file on disk is not safe to load, or could not be read. Never offered. Sorted. */
 	TArray<FName> UnsafePackages;
 
+	/** Distinct clean blocking packages that cannot be reloaded in place (see FReloadCandidateFacts::bReloadable). Never offered. Sorted. */
+	TArray<FName> NotReloadablePackages;
+
+	/** Blocking packages not offered for either reason. */
+	int32 NumNotOffered() const { return UnsafePackages.Num() + NotReloadablePackages.Num(); }
+
 	/** Clean blocking packages whose file has not been read for its current stat. The caller reads them and computes again. Sorted. */
 	TArray<FName> NeedsDiskRead;
 
@@ -50,7 +64,7 @@ struct FReloadOffer
 	{
 		return Packages == Other.Packages && NumWaitingOnOffered == Other.NumWaitingOnOffered
 			&& NumWaitingOnDirty == Other.NumWaitingOnDirty && NumDirtyPackages == Other.NumDirtyPackages
-			&& UnsafePackages == Other.UnsafePackages;
+			&& UnsafePackages == Other.UnsafePackages && NotReloadablePackages == Other.NotReloadablePackages;
 	}
 	bool operator!=(const FReloadOffer& Other) const { return !(*this == Other); }
 };
@@ -59,8 +73,8 @@ namespace ReloadOffer
 {
 	/**
 	 * The notification's offer: the distinct blocking packages that are
-	 * resident, clean, deferred as changed or unverifiable, and safe to load
-	 * from disk. A clean package's reload loses nothing. Dependency-dirty
+	 * resident, clean, reloadable in place, deferred as changed or
+	 * unverifiable, and safe to load from disk. A clean package's reload loses nothing. Dependency-dirty
 	 * deferrals, and those whose blocking package was dirtied since, are
 	 * counted separately and never offered. GetFacts is called once per
 	 * distinct blocking package.

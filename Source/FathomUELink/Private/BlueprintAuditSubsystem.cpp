@@ -40,8 +40,11 @@
 #include "UObject/ObjectRedirector.h"
 #include "UObject/ObjectSaveContext.h"
 #include "Editor.h"
+#include "Engine/Level.h"
+#include "Engine/World.h"
 #include "Misc/App.h"
 #include "Misc/CoreMisc.h"
+#include "Misc/FeedbackContext.h"
 #include "AssetCompilingManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Framework/Application/SlateApplication.h"
@@ -203,6 +206,7 @@ void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	// Resolutions of deferrals. Both hooks only record; OnChangeTick acts.
 	FCoreUObjectDelegates::OnPackageReloaded.AddUObject(this, &UBlueprintAuditSubsystem::OnPackageReloaded);
 	FCoreUObjectDelegates::GetPostGarbageCollect().AddUObject(this, &UBlueprintAuditSubsystem::OnPostGarbageCollect);
+	UPackage::PackageDirtyStateChangedEvent.AddUObject(this, &UBlueprintAuditSubsystem::OnPackageDirtyStateChanged);
 
 	// Audits from an older writer can be wrong with a matching hash (bug 8).
 	ForcedReaudit = MakeShared<FForcedReaudit>();
@@ -212,6 +216,12 @@ void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 		UE_LOG(LogFathomUELink, Display,
 			TEXT("Fathom: Re-auditing every asset once after an update (writer revision %d), including assets whose audits look fresh."),
 			FForcedReaudit::WriterRevision);
+	}
+	else if (ForcedReaudit->IsPassIncomplete())
+	{
+		UE_LOG(LogFathomUELink, Display,
+			TEXT("Fathom: Resuming the one-time re-audit after an update (writer revision %d): %d asset(s) left."),
+			FForcedReaudit::WriterRevision, ForcedReaudit->NumPending());
 	}
 
 	StartRun(EStaleCheckRunKind::Startup);
@@ -231,8 +241,13 @@ void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	ReauditCommand = IConsoleManager::Get().RegisterConsoleCommand(
 		TEXT("Fathom.Reaudit"),
 		TEXT("Re-check every audited asset against its file on disk, as at editor startup, and re-audit the changed ones. ")
-		TEXT("Also retries assets set aside after repeated failures."),
+		TEXT("Also retries assets set aside after repeated failures, and finishes an unfinished one-time re-audit after an update."),
 		FConsoleCommandDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::RequestReaudit));
+
+	ShowReloadCommand = IConsoleManager::Get().RegisterConsoleCommand(
+		TEXT("Fathom.ShowReloadNotification"),
+		TEXT("Show the notification offering to reload assets whose files changed on disk, after it was dismissed."),
+		FConsoleCommandDelegate::CreateUObject(this, &UBlueprintAuditSubsystem::ShowReloadNotification));
 
 	FAuditFileUtils::WriteAuditManifest();
 
@@ -271,6 +286,7 @@ void UBlueprintAuditSubsystem::Deinitialize()
 	FCoreUObjectDelegates::OnEndLoadPackage.RemoveAll(this);
 	FCoreUObjectDelegates::OnPackageReloaded.RemoveAll(this);
 	FCoreUObjectDelegates::GetPostGarbageCollect().RemoveAll(this);
+	UPackage::PackageDirtyStateChangedEvent.RemoveAll(this);
 	FAuditExtensionRegistry::Get().OnExtensionRegistered().RemoveAll(this);
 
 	EndProgressNotification();
@@ -285,6 +301,11 @@ void UBlueprintAuditSubsystem::Deinitialize()
 	{
 		IConsoleManager::Get().UnregisterConsoleObject(ReauditCommand);
 		ReauditCommand = nullptr;
+	}
+	if (ShowReloadCommand != nullptr)
+	{
+		IConsoleManager::Get().UnregisterConsoleObject(ShowReloadCommand);
+		ShowReloadCommand = nullptr;
 	}
 
 	if (FModuleManager::Get().IsModuleLoaded("AssetRegistry"))
@@ -346,7 +367,8 @@ void UBlueprintAuditSubsystem::Deinitialize()
 				ForcedReaudit->Resolve(Package);
 			}
 		}
-		ForcedReaudit->SavePendingIfChanged();
+		// Saved even mid-pass, so the next launch resumes with the remainder.
+		ForcedReaudit->SavePendingIfDue(FPlatformTime::Seconds(), /*bForce*/ true);
 	}
 
 	// 4. Clear the crash breadcrumb. Reaching here means we shut down cleanly, so
@@ -404,17 +426,17 @@ void UBlueprintAuditSubsystem::OnPackageSaved(const FString& PackageFileName, UP
 		// On-save audits it; a deferral would only be stale.
 		ExternalChange->ClearDeferral(Package->GetFName());
 
-		// Entries deferred on this package can now be verified against it.
+		// Entries deferred on this package can now be verified against it,
+		// watching or not, parked or not: a save resolves them.
+		TSet<FName> Saved;
+		Saved.Add(Package->GetFName());
 		if (ChangeQueue.IsValid())
 		{
-			ChangeQueue->SetWatching(CVarWatchExternalChanges.GetValueOnGameThread());
-			ChangeQueue->RequeueBlockedBy(Package->GetFName(), ExternalChange->GetDeferrals(), FPlatformTime::Seconds());
+			ChangeQueue->RequeueResolved(Saved, ExternalChange->GetDeferrals(), FPlatformTime::Seconds());
 		}
 		// Their reason is gone with the save, which also overwrote the synced
 		// revision: nothing is left to reload for them. The requeue above
 		// re-checks them, deferring again if something else blocks.
-		TSet<FName> Saved;
-		Saved.Add(Package->GetFName());
 		ExternalChange->ClearDeferralsBlockedBy(Saved);
 		ReloadDiskChecks.Remove(Package->GetFName());
 	}
@@ -619,7 +641,8 @@ void UBlueprintAuditSubsystem::HandleRemovedPackage(FName Package)
 
 bool UBlueprintAuditSubsystem::OnChangeTick(float DeltaTime)
 {
-	// The core ticker can tick inside the reload's slow tasks.
+	// Reentrancy guard: if anything ticks the core ticker inside ReloadPackages
+	// (a modal it raises, see IsInsideModalOrSlowTask), do nothing until it returns.
 	if (!ChangeQueue.IsValid() || bReloadInProgress)
 	{
 		return true;
@@ -644,11 +667,18 @@ bool UBlueprintAuditSubsystem::OnChangeTick(float DeltaTime)
 			RequeueRetry(Package, TEXT("its audit write was rejected: the file changed, or the write failed"));
 		}
 	}
+	// During runs too: the forced pass is a run, and its progress is saved as it goes.
+	if (ForcedReaudit.IsValid())
+	{
+		ForcedReaudit->SavePendingIfDue(Now);
+	}
 
 	ProcessResolutions(Now);
 	if (bReloadDismissRequested)
 	{
 		bReloadDismissRequested = false;
+		// Dismiss after a Reload click still waiting (PIE, a modal) cancels it.
+		bReloadRequested = false;
 		if (ShownReloadOffer.IsValid())
 		{
 			DismissedReloadPackages = TSet<FName>(ShownReloadOffer->Packages);
@@ -687,10 +717,6 @@ bool UBlueprintAuditSubsystem::OnChangeTick(float DeltaTime)
 
 	TryRunOwedSweep();
 	WriteSkipReportIfChanged();
-	if (ForcedReaudit.IsValid())
-	{
-		ForcedReaudit->SavePendingIfChanged();
-	}
 	RefreshReloadNotification(/*bForce*/ false);
 	return true;
 }
@@ -761,7 +787,7 @@ bool UBlueprintAuditSubsystem::TryProcessReloadRequest()
 
 	// Decided again now, with every candidate read: the offer may have
 	// changed since it was shown, and a package dirtied since is never reloaded.
-	const FReloadOffer Offer = ComputeReloadOffer(MAX_int32);
+	const FReloadOffer Offer = ComputeReloadOffer(MAX_int64);
 	TArray<UPackage*> ToReload;
 	for (const FName Name : Offer.Packages)
 	{
@@ -813,7 +839,7 @@ bool UBlueprintAuditSubsystem::TryProcessReloadRequest()
 	// Settled at the batch's PostBatchPostGC.
 	TSet<FName> Reloaded = MoveTemp(ReloadedByFathom);
 	ReloadedByFathom.Reset();
-	const int32 Queued = ResolveReloadedPackages(Reloaded, /*bExplicit*/ true);
+	const int32 Queued = ResolveReloadedPackages(Reloaded);
 	UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Reloaded %d asset(s); re-checking %d audit(s)"), Reloaded.Num(), Queued);
 
 	RefreshReloadNotification(/*bForce*/ true);
@@ -855,7 +881,7 @@ void UBlueprintAuditSubsystem::ProcessResolutions(double Now)
 	{
 		const TSet<FName> Reloaded = MoveTemp(ReloadedSettled);
 		ReloadedSettled.Reset();
-		ResolveReloadedPackages(Reloaded, /*bExplicit*/ false);
+		ResolveReloadedPackages(Reloaded);
 	}
 
 	// Rare under RF_Standalone, but an unloaded blocking package's next load
@@ -874,7 +900,7 @@ void UBlueprintAuditSubsystem::ProcessResolutions(double Now)
 		}
 		if (!Gone.IsEmpty())
 		{
-			const int32 Requeued = ChangeQueue->RequeueBlockedBy(Gone, ExternalChange->GetDeferrals(), Now);
+			const int32 Requeued = ChangeQueue->RequeueResolved(Gone, ExternalChange->GetDeferrals(), Now);
 			const TArray<FName> Cleared = ExternalChange->ClearDeferralsBlockedBy(Gone);
 			for (const FName Package : Gone)
 			{
@@ -884,9 +910,48 @@ void UBlueprintAuditSubsystem::ProcessResolutions(double Now)
 				Cleared.Num(), Requeued);
 		}
 	}
+
+	// A blocking package that went clean without a save (an undo, a revert):
+	// what it blocked may verify now. The deferrals stay; the re-check
+	// replaces or clears them.
+	if (!CleanedPackages.IsEmpty())
+	{
+		const TSet<FName> Cleaned = MoveTemp(CleanedPackages);
+		CleanedPackages.Reset();
+		const int32 Requeued = ChangeQueue->RequeueResolved(Cleaned, ExternalChange->GetDeferrals(), Now);
+		UE_CLOG(Requeued > 0, LogFathomUELink, Verbose, TEXT("Fathom: %d deferred audit(s) queued for a re-check: a package they wait on has no unsaved changes now"),
+			Requeued);
+	}
+
+	// Disk checks of packages that no longer block anything.
+	if (!ReloadDiskChecks.IsEmpty())
+	{
+		TSet<FName> Blocking;
+		for (const TPair<FName, FDeferral>& Pair : ExternalChange->GetDeferrals())
+		{
+			Blocking.Add(Pair.Value.BlockingPackage.IsNone() ? Pair.Key : Pair.Value.BlockingPackage);
+		}
+		for (auto It = ReloadDiskChecks.CreateIterator(); It; ++It)
+		{
+			if (!Blocking.Contains(It.Key()))
+			{
+				It.RemoveCurrent();
+			}
+		}
+	}
 }
 
-int32 UBlueprintAuditSubsystem::ResolveReloadedPackages(const TSet<FName>& Reloaded, bool bExplicit)
+void UBlueprintAuditSubsystem::OnPackageDirtyStateChanged(UPackage* Package)
+{
+	// Records only. Fired on whatever thread changed the flag; only the game
+	// thread's changes are taken, which covers editor undo and revert.
+	if (Package != nullptr && IsInGameThread() && !Package->IsDirty())
+	{
+		CleanedPackages.Add(Package->GetFName());
+	}
+}
+
+int32 UBlueprintAuditSubsystem::ResolveReloadedPackages(const TSet<FName>& Reloaded)
 {
 	if (Reloaded.IsEmpty() || !ExternalChange.IsValid() || !ChangeQueue.IsValid())
 	{
@@ -904,10 +969,8 @@ int32 UBlueprintAuditSubsystem::ResolveReloadedPackages(const TSet<FName>& Reloa
 		},
 		[](FName Package) { return FAuditFileUtils::IsAuditablePackage(Package.ToString()); });
 
-	const int32 Queued = ChangeQueue->OnPackagesReloaded(Recheck, FPlatformTime::Seconds(), bExplicit);
-	// The resident copies match their files now. Not queued (watching off,
-	// and not Fathom's reload): their audits stay stale until Fathom.Reaudit
-	// or the next launch, as for any change while not watching.
+	const int32 Queued = ChangeQueue->OnPackagesReloaded(Recheck, FPlatformTime::Seconds());
+	// The resident copies match their files now; the deferrals are queued above.
 	ExternalChange->ClearDeferralsBlockedBy(Reloaded);
 	for (const FName Package : Reloaded)
 	{
@@ -927,6 +990,11 @@ FReloadCandidateFacts UBlueprintAuditSubsystem::GetReloadCandidateFacts(FName Pa
 	}
 	Facts.bResident = true;
 	Facts.bDirty = Found->IsDirty();
+	Facts.bReloadable = IsReloadablePackage(*Found);
+	if (!Facts.bReloadable)
+	{
+		return Facts;
+	}
 	if (FAuditLoadGuard::IsUnloadable(Package.ToString()))
 	{
 		Facts.bLoadSafeOnDisk = false;
@@ -944,22 +1012,53 @@ FReloadCandidateFacts UBlueprintAuditSubsystem::GetReloadCandidateFacts(FName Pa
 	return Facts;
 }
 
-void UBlueprintAuditSubsystem::CheckReloadCandidateOnDisk(FName Package)
+bool UBlueprintAuditSubsystem::IsReloadablePackage(const UPackage& Package)
+{
+	// Project content only: engine and engine-plugin packages hold what
+	// engine statics point at, and reloading them leaves those dangling.
+	const FString Name = Package.GetName();
+	if (!FAuditFileUtils::IsAuditablePackage(Name) || Package.HasAnyPackageFlags(PKG_CompiledIn) || Package.ContainsMap())
+	{
+		return false;
+	}
+	const FString Path = AuditIdentity::GetPackageFilePath(&Package);
+	if (Path.IsEmpty() || !FAuditFileStat::Read(Path).IsSet())
+	{
+		return false;
+	}
+	// A rooted object is held by something outside the package's referencers,
+	// which a reload cannot repoint. A world or level is a map, reloaded only
+	// through the level editor, and an external (one file per actor) object
+	// belongs to its level.
+	bool bReloadable = true;
+	ForEachObjectWithPackage(&Package, [&bReloadable](UObject* Object)
+	{
+		if (Object->IsRooted() || Object->IsA<UWorld>() || Object->IsA<ULevel>() || Object->IsPackageExternal())
+		{
+			bReloadable = false;
+		}
+		return bReloadable;
+	});
+	return bReloadable;
+}
+
+int64 UBlueprintAuditSubsystem::CheckReloadCandidateOnDisk(FName Package)
 {
 	FAuditReloadDiskCheck Check;
 	UPackage* const Found = FindPackage(nullptr, *Package.ToString());
 	const FString Path = IsValid(Found) ? AuditIdentity::GetPackageFilePath(Found) : FString();
 	Check.Stat = Path.IsEmpty() ? TOptional<FAuditFileStat>() : FAuditFileStat::Read(Path);
 	IAssetRegistry* const AssetRegistry = IAssetRegistry::Get();
+	FString UnsafeImport;
 	if (Check.Stat.IsSet() && AssetRegistry != nullptr)
 	{
-		// As a forced entry is read: the summary must be valid and the
-		// registry data present. A file mid-write fails here and is read
-		// again once its stat moves.
+		// As a forced entry is read, without the hash, which nothing here
+		// needs: the summary must be valid and the registry data present. A
+		// file mid-write fails here and is read again once its stat moves.
 		FAuditPackageReadOptions Options;
 		Options.AssetRegistry = AssetRegistry;
 		Options.PackageName = Package;
-		Options.bForce = true;
+		Options.bSkipHash = true;
 		const FAuditPackageReadResult Read = AuditPackageRead::ReadPackage(Path, Options);
 		if (Read.Status == EAuditPackageReadStatus::Ok && Read.Disk.bHasPackageData && Read.Disk.Stat == *Check.Stat)
 		{
@@ -972,30 +1071,53 @@ void UBlueprintAuditSubsystem::CheckReloadCandidateOnDisk(FName Package)
 			{
 				FAuditLoadGuard::AddBrokenBlueprintSeed(*AssetRegistry, Asset);
 			}
+			// The reload loads what the file on disk imports, too.
+			for (const FName Dependency : Read.Disk.Dependencies)
+			{
+				if (Check.bLoadSafe && FAuditLoadGuard::IsUnloadable(Dependency.ToString()))
+				{
+					Check.bLoadSafe = false;
+					UnsafeImport = Dependency.ToString();
+				}
+			}
 		}
 	}
-	UE_CLOG(!Check.bLoadSafe, LogFathomUELink, Log,
+	UE_CLOG(!Check.bLoadSafe && UnsafeImport.IsEmpty(), LogFathomUELink, Log,
 		TEXT("Fathom: Not offering to reload %s: its file on disk could not be read, or is not safe to load"), *Package.ToString());
+	UE_CLOG(!UnsafeImport.IsEmpty(), LogFathomUELink, Log,
+		TEXT("Fathom: Not offering to reload %s: its file on disk depends on %s, which is not safe to load"), *Package.ToString(), *UnsafeImport);
+	const int64 Size = Check.Stat.IsSet() ? Check.Stat->Size : 0;
 	ReloadDiskChecks.Add(Package, Check);
+	return Size;
 }
 
-FReloadOffer UBlueprintAuditSubsystem::ComputeReloadOffer(int32 DiskReadBudget)
+FReloadOffer UBlueprintAuditSubsystem::ComputeReloadOffer(int64 DiskReadByteBudget)
 {
 	const auto GetFacts = [this](FName Package) { return GetReloadCandidateFacts(Package); };
 	FReloadOffer Offer = ReloadOffer::Compute(ExternalChange->GetDeferrals(), GetFacts);
-	while (!Offer.NeedsDiskRead.IsEmpty() && DiskReadBudget > 0)
+	// At least one file per call, however large, so a big file cannot stall the offer.
+	bool bReadAny = false;
+	while (!Offer.NeedsDiskRead.IsEmpty() && (DiskReadByteBudget > 0 || !bReadAny))
 	{
 		for (const FName Package : Offer.NeedsDiskRead)
 		{
-			if (DiskReadBudget-- <= 0)
+			if (DiskReadByteBudget <= 0 && bReadAny)
 			{
 				break;
 			}
-			CheckReloadCandidateOnDisk(Package);
+			DiskReadByteBudget -= FMath::Max<int64>(CheckReloadCandidateOnDisk(Package), 1);
+			bReadAny = true;
 		}
 		Offer = ReloadOffer::Compute(ExternalChange->GetDeferrals(), GetFacts);
 	}
 	return Offer;
+}
+
+void UBlueprintAuditSubsystem::ShowReloadNotification()
+{
+	DismissedReloadPackages.Reset();
+	RefreshReloadNotification(/*bForce*/ true);
+	UE_CLOG(!ReloadNotification.IsValid(), LogFathomUELink, Display, TEXT("Fathom: No asset needs a reload."));
 }
 
 void UBlueprintAuditSubsystem::RefreshReloadNotification(bool bForce)
@@ -1013,7 +1135,7 @@ void UBlueprintAuditSubsystem::RefreshReloadNotification(bool bForce)
 	}
 	LastReloadNotificationRefresh = Now;
 
-	const FReloadOffer Offer = ComputeReloadOffer(ReloadDiskReadsPerRefresh);
+	const FReloadOffer Offer = ComputeReloadOffer(ReloadDiskBytesPerRefresh);
 	if (!Offer.NeedsDiskRead.IsEmpty())
 	{
 		// More to read: the next tick goes on, a few files at a time.
@@ -1059,6 +1181,13 @@ void UBlueprintAuditSubsystem::RefreshReloadNotification(bool bForce)
 				"{0} {0}|plural(one=asset is,other=assets are) not offered: the file on disk is not safe to load. See the Output Log."),
 			Offer.UnsafePackages.Num()));
 	}
+	if (!Offer.NotReloadablePackages.IsEmpty())
+	{
+		Lines.Add(FText::Format(
+			NSLOCTEXT("Fathom", "ReloadOfferNotReloadable",
+				"{0} {0}|plural(one=asset is,other=assets are) not offered: maps, engine content and assets held in memory are not reloaded in place. Restart the editor to load the change."),
+			Offer.NotReloadablePackages.Num()));
+	}
 	const FText SubText = FText::Join(FText::FromString(TEXT("\n")), Lines);
 
 	constexpr int32 MaxNamed = 5;
@@ -1074,7 +1203,7 @@ void UBlueprintAuditSubsystem::RefreshReloadNotification(bool bForce)
 	ReloadTooltip = FText::Format(
 		NSLOCTEXT("Fathom", "ReloadTooltip",
 			"Reload from disk, so Fathom can audit the revision on disk:{0}\n\n"
-			"Saving one of these assets instead overwrites the revision on disk with the loaded copy."),
+			"Open editors of these assets are closed first. Saving one of them instead overwrites the revision on disk with the loaded copy."),
 		FText::FromString(Names.ToString()));
 
 	if (Item.IsValid())
@@ -1103,7 +1232,7 @@ void UBlueprintAuditSubsystem::RefreshReloadNotification(bool bForce)
 		Info.ButtonDetails.Add(FNotificationButtonInfo(
 			NSLOCTEXT("Fathom", "DismissButton", "Dismiss"),
 			NSLOCTEXT("Fathom", "DismissTooltip",
-				"Hide this until another asset needs a reload. The audits stay out of date until the assets are reloaded or saved."),
+				"Hide this until another asset needs a reload, or until the Fathom.ShowReloadNotification console command. The audits stay out of date until the assets are reloaded or saved."),
 			FSimpleDelegate::CreateWeakLambda(this, [this]() { bReloadDismissRequested = true; }),
 			SNotificationItem::CS_Pending));
 		Item = FSlateNotificationManager::Get().AddNotification(Info);
@@ -1145,7 +1274,16 @@ void UBlueprintAuditSubsystem::ApplyForcedReaudit(TArray<FStaleCheckEntry>& Entr
 		{
 			Candidates.Add(FName(*Entry.PackageName));
 		}
-		ForcedReaudit->BeginFullRun(Candidates);
+		// A pending package the list left out is dropped only when it is
+		// gone: no source file, or no longer auditable. An unknown class or a
+		// disabled plugin is a gap in this list, not a reason to forget it.
+		ForcedReaudit->BeginFullRun(Candidates, [](FName Package)
+		{
+			const FString Name = Package.ToString();
+			return !FAuditFileUtils::IsAuditablePackage(Name) || !FPackageName::DoesPackageExist(Name);
+		});
+		// Saved at once: from here a closed editor resumes the pass.
+		ForcedReaudit->SavePendingIfDue(FPlatformTime::Seconds(), /*bForce*/ true);
 	}
 	int32 Forced = 0;
 	for (FStaleCheckEntry& Entry : Entries)
@@ -1160,9 +1298,9 @@ void UBlueprintAuditSubsystem::ApplyForcedReaudit(TArray<FStaleCheckEntry>& Entr
 	{
 		return;
 	}
-	if (ForcedReaudit->IsFullPassOwed())
+	if (ForcedReaudit->IsPassIncomplete())
 	{
-		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Forcing a full re-audit of %d asset(s), once after an update"), Forced);
+		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Forcing a re-audit of %d asset(s), once after an update"), Forced);
 	}
 	else
 	{
@@ -1560,17 +1698,17 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		// uncancelled; what it left stays pending for later runs.
 		if (ForcedReaudit.IsValid())
 		{
-			const bool bWasOwed = ForcedReaudit->IsFullPassOwed();
-			if (bFullRun && bRunListBuilt && ForcedReaudit->CompleteFullRun(bRunCancelled))
+			const bool bWasIncomplete = ForcedReaudit->IsPassIncomplete();
+			if (bFullRun && bRunListBuilt && ForcedReaudit->CompleteFullRun(bRunCancelled, FPlatformTime::Seconds()))
 			{
 				UE_LOG(LogFathomUELink, Display, TEXT("Fathom: The forced re-audit after the update is complete; %d asset(s) are left for later runs."),
 					ForcedReaudit->NumPending());
 			}
-			else if (bFullRun && bWasOwed && bRunCancelled)
+			else if (bFullRun && bWasIncomplete && bRunCancelled)
 			{
-				UE_LOG(LogFathomUELink, Display, TEXT("Fathom: The forced re-audit was cancelled; it runs again with the next full audit."));
+				UE_LOG(LogFathomUELink, Display, TEXT("Fathom: The forced re-audit was cancelled; the next full audit resumes it with the assets it had left."));
 			}
-			ForcedReaudit->SavePendingIfChanged();
+			ForcedReaudit->SavePendingIfDue(FPlatformTime::Seconds(), /*bForce*/ true);
 		}
 
 		// Clean up state
@@ -1594,6 +1732,32 @@ bool UBlueprintAuditSubsystem::IsPlayInEditorActive()
 	return GEditor != nullptr && GEditor->PlayWorld != nullptr;
 }
 
+bool UBlueprintAuditSubsystem::IsInsideModalOrSlowTask(FString* OutReason)
+{
+	// Some engine code ticks the core ticker from inside a modal or a long
+	// operation: the source control submit dialog's widget tick
+	// (SSourceControlSubmit.cpp), material baking (MaterialBakingModule.cpp)
+	// and HLOD builds (HierarchicalLOD.cpp). OnChangeTick and the run's
+	// ticker then run nested in that frame, mid-operation.
+	if (FSlateApplication::IsInitialized() && FSlateApplication::Get().GetActiveModalWindow().IsValid())
+	{
+		if (OutReason != nullptr)
+		{
+			*OutReason = TEXT("a modal window is open");
+		}
+		return true;
+	}
+	if (GWarn != nullptr && !GWarn->GetScopeStack().IsEmpty())
+	{
+		if (OutReason != nullptr)
+		{
+			*OutReason = TEXT("a slow task is running");
+		}
+		return true;
+	}
+	return false;
+}
+
 bool UBlueprintAuditSubsystem::IsSafeToLoadAssetsNow(FString& OutReason)
 {
 	const float ForceNotIdlePeriod = CVarDebugForceNotIdlePeriod.GetValueOnGameThread();
@@ -1606,6 +1770,11 @@ bool UBlueprintAuditSubsystem::IsSafeToLoadAssetsNow(FString& OutReason)
 	if (IsPlayInEditorActive())
 	{
 		OutReason = TEXT("a PIE session is running");
+		return false;
+	}
+
+	if (IsInsideModalOrSlowTask(&OutReason))
+	{
 		return false;
 	}
 
@@ -1650,8 +1819,10 @@ bool UBlueprintAuditSubsystem::WaitForEditorIdle()
 		EditorIdleSince = 0.0;
 
 		// A PIE session always ends, and auditing during one would hitch it badly.
-		// Wait it out without burning the give-up budget.
-		if (IsPlayInEditorActive())
+		// A modal or slow task also ends, and loading from inside one is the
+		// nested tick the gate exists for. Wait them out without burning the
+		// give-up budget, so the bypass never loads from inside one.
+		if (IsPlayInEditorActive() || IsInsideModalOrSlowTask())
 		{
 			IdleWaitStartTime = Now;
 		}

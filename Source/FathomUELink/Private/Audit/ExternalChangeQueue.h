@@ -79,7 +79,9 @@ public:
 	/**
 	 * Fathom.Audit.WatchExternalChanges. Off: events still move the clock, but
 	 * queue nothing and requeue no deferral, and removals delete at once.
-	 * Retries of runs still requeue: they finish work a run started.
+	 * Retries of runs still requeue, and so do deferrals whose blocking
+	 * package is resolved (saved, reloaded, unloaded, clean again): they
+	 * finish work a run started.
 	 */
 	void SetWatching(bool bInWatching) { bWatching = bInWatching; }
 	bool IsWatching() const { return bWatching; }
@@ -115,12 +117,20 @@ public:
 
 	/**
 	 * Packages to re-check after a reload (see ReloadOffer::PackagesToRecheck):
-	 * un-parked, retries reset, and queued, as a change is. A reload the user
-	 * asked Fathom for (bExplicit) queues even when not watching; a reload
-	 * by anything else is a change like any other and does not. Returns how
-	 * many were queued.
+	 * un-parked, retries reset, and queued, as a change is. Even when not
+	 * watching: a reload resolves resident state, it is not a change on disk,
+	 * so it finishes what a run started, as a retry does. Returns how many
+	 * were queued.
 	 */
-	int32 OnPackagesReloaded(const TSet<FName>& Packages, double Now, bool bExplicit);
+	int32 OnPackagesReloaded(const TSet<FName>& Packages, double Now);
+
+	/**
+	 * Every deferral whose blocking package is in Resolved (saved, reloaded,
+	 * unloaded, or clean again) is un-parked, its retries reset, and queued,
+	 * even when not watching, for the same reason. Unlike RequeueBlockedBy,
+	 * which a registry event drives. Returns how many.
+	 */
+	int32 RequeueResolved(const TSet<FName>& Resolved, const TMap<FName, FDeferral>& Deferrals, double Now);
 
 	//~ Retries and parking.
 

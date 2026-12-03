@@ -218,6 +218,18 @@ bool FFathomAuditPackageReadTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Depends on its class's module"), Read.Disk.Dependencies.Contains(FName(TEXT("/Script/Engine"))));
 	}
 
+	// Skip the hash: the package data without the MD5.
+	{
+		FAuditPackageReadOptions Options;
+		Options.AssetRegistry = GetRegistry();
+		Options.bSkipHash = true;
+		const FAuditPackageReadResult Read = AuditPackageRead::ReadPackage(Fixture.File, Options);
+		TestTrue(TEXT("A read without the hash is Ok"), Read.Status == EAuditPackageReadStatus::Ok);
+		TestTrue(TEXT("No hash is computed"), Read.Hash.IsEmpty());
+		TestTrue(TEXT("The package data is read, as if forced"), Read.Disk.bHasPackageData && Read.Disk.Assets.Num() == 1);
+		TestEqual(TEXT("The stat is recorded"), Read.Disk.Stat.Size, IFileManager::Get().FileSize(*Fixture.File));
+	}
+
 	// Matching hash, not forced: hash and stat only.
 	{
 		FAuditPackageReadOptions Options;

@@ -175,11 +175,14 @@ FAuditPackageReadResult AuditPackageRead::ReadPackage(const FString& FilePath, c
 	}
 	const int64 ReaderSize = Reader->TotalSize();
 
-	Result.Hash = FAuditFileUtils::ComputeArchiveHash(*Reader);
-	if (Result.Hash.IsEmpty())
+	if (!Options.bSkipHash)
 	{
-		Result.Status = EAuditPackageReadStatus::ReadFailed;
-		return Result;
+		Result.Hash = FAuditFileUtils::ComputeArchiveHash(*Reader);
+		if (Result.Hash.IsEmpty())
+		{
+			Result.Status = EAuditPackageReadStatus::ReadFailed;
+			return Result;
+		}
 	}
 
 	if (Options.Cancel != nullptr && Options.Cancel->load(std::memory_order_relaxed))
@@ -190,7 +193,7 @@ FAuditPackageReadResult AuditPackageRead::ReadPackage(const FString& FilePath, c
 
 	Result.Status = EAuditPackageReadStatus::Ok;
 	const bool bHashDiffers = Options.ExpectedHash.IsSet() && *Options.ExpectedHash != Result.Hash;
-	if (Options.AssetRegistry != nullptr && (Options.bForce || bHashDiffers))
+	if (Options.AssetRegistry != nullptr && (Options.bForce || Options.bSkipHash || bHashDiffers))
 	{
 		Result.Status = ReadPackageData(*Reader, FilePath, Options, Result.Disk);
 	}

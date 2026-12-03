@@ -6,6 +6,11 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 
+namespace
+{
+	const TCHAR* InProgressPrefix = TEXT("@in-progress ");
+}
+
 FString FForcedReaudit::GetMarkerPath(const FString& InDir)
 {
 	return InDir / TEXT("writer-revision.txt");
@@ -22,42 +27,81 @@ void FForcedReaudit::Load(const FString& InDir, int32 InRevision)
 	Revision = InRevision;
 	Pending.Reset();
 	bPendingChanged = false;
+	ResolvedSinceSave = 0;
+	LastFailedWriteTime.Reset();
+	bWarnedWriteFailure = false;
 
 	FString MarkerText;
 	int32 Written = 0;
 	const bool bMarkerRead = FFileHelper::LoadFileToString(MarkerText, *GetMarkerPath(Dir))
 		&& LexTryParseString(Written, *MarkerText.TrimStartAndEnd());
-	bFullPassOwed = !bMarkerRead || Written < Revision;
-	if (bFullPassOwed)
-	{
-		return;
-	}
+	bMarkerOwed = !bMarkerRead || Written < Revision;
 
+	TSet<FName> Listed;
+	TOptional<int32> InProgress;
 	TArray<FString> Lines;
 	if (FFileHelper::LoadFileToStringArray(Lines, *GetPendingPath(Dir)))
 	{
 		for (FString& Line : Lines)
 		{
 			Line.TrimStartAndEndInline();
-			if (!Line.IsEmpty() && !Line.StartsWith(TEXT("#")))
+			if (Line.StartsWith(InProgressPrefix))
 			{
-				Pending.Add(FName(*Line));
+				int32 Value = 0;
+				if (LexTryParseString(Value, *Line.Mid(FCString::Strlen(InProgressPrefix))))
+				{
+					InProgress = Value;
+				}
+			}
+			else if (!Line.IsEmpty() && !Line.StartsWith(TEXT("#")))
+			{
+				Listed.Add(FName(*Line));
 			}
 		}
 	}
+
+	if (!bMarkerOwed)
+	{
+		// The pass is complete: the list is what it left.
+		bForceAll = false;
+		bPassStarted = true;
+		Pending = MoveTemp(Listed);
+	}
+	else if (InProgress.IsSet() && *InProgress == Revision)
+	{
+		// This revision's pass was interrupted: resume with what it had left.
+		bForceAll = false;
+		bPassStarted = true;
+		Pending = MoveTemp(Listed);
+	}
+	else
+	{
+		// Not started, or a list from an older pass: force everything.
+		bForceAll = true;
+		bPassStarted = false;
+	}
+	LastSaveTime = 0.0;
 }
 
-void FForcedReaudit::BeginFullRun(const TSet<FName>& Candidates)
+void FForcedReaudit::BeginFullRun(const TSet<FName>& Candidates, TFunctionRef<bool(FName)> IsGone)
 {
-	if (bFullPassOwed)
+	if (bForceAll)
 	{
+		// From here the pending list is the pass: only what is left is forced.
 		Pending = Candidates;
+		bForceAll = false;
+		bPassStarted = true;
 		bPendingChanged = true;
 		return;
 	}
-	const int32 Before = Pending.Num();
-	Pending = Pending.Intersect(Candidates);
-	bPendingChanged |= Pending.Num() != Before;
+	for (auto It = Pending.CreateIterator(); It; ++It)
+	{
+		if (!Candidates.Contains(*It) && IsGone(*It))
+		{
+			It.RemoveCurrent();
+			bPendingChanged = true;
+		}
+	}
 }
 
 void FForcedReaudit::Resolve(FName Package)
@@ -65,66 +109,91 @@ void FForcedReaudit::Resolve(FName Package)
 	if (Pending.Remove(Package) > 0)
 	{
 		bPendingChanged = true;
+		++ResolvedSinceSave;
 	}
 }
 
-bool FForcedReaudit::CompleteFullRun(bool bCancelled)
+bool FForcedReaudit::CompleteFullRun(bool bCancelled, double Now)
 {
-	if (!bFullPassOwed || bCancelled)
+	if (!bMarkerOwed || !bPassStarted || bCancelled)
 	{
 		return false;
 	}
-	// The pending list first: a crash before the marker forces everything
-	// again, which is safe; the other order could lose the pending list.
-	if (!WritePending())
+	// The pending list first, still in progress: a crash before the marker
+	// resumes the pass from it; the other order could lose the list.
+	bPendingChanged = true;
+	if (!WritePending(/*bInProgress*/ true, Now))
 	{
 		return false;
 	}
 	if (!AuditWrite::WriteAtomic(FString::Printf(TEXT("%d\n"), Revision), GetMarkerPath(Dir)))
 	{
-		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Could not write %s; the forced re-audit runs again next launch."), *GetMarkerPath(Dir));
+		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Could not write %s; the forced re-audit finishes at a later launch."), *GetMarkerPath(Dir));
 		return false;
 	}
-	bFullPassOwed = false;
+	bMarkerOwed = false;
+	bForceAll = false;
+	// A current marker makes the in-progress line moot; the next save drops it.
+	bPendingChanged = true;
 	return true;
 }
 
-bool FForcedReaudit::SavePendingIfChanged()
+bool FForcedReaudit::SavePendingIfDue(double Now, bool bForce)
 {
-	if (bFullPassOwed || !bPendingChanged)
+	if (!bPendingChanged || !bPassStarted)
 	{
 		return false;
 	}
-	return WritePending();
+	if (!bForce && LastFailedWriteTime.IsSet() && Now - *LastFailedWriteTime < FailedWriteBackoffSeconds)
+	{
+		return false;
+	}
+	if (!bForce && bMarkerOwed && Now - LastSaveTime < InProgressSaveSeconds && ResolvedSinceSave < InProgressSaveEveryResolved)
+	{
+		return false;
+	}
+	return WritePending(/*bInProgress*/ bMarkerOwed, Now);
 }
 
-bool FForcedReaudit::WritePending()
+bool FForcedReaudit::WritePending(bool bInProgress, double Now)
 {
 	const FString Path = GetPendingPath(Dir);
-	if (Pending.IsEmpty())
+	bool bWritten = false;
+	if (Pending.IsEmpty() && !bInProgress)
 	{
 		IFileManager& FileManager = IFileManager::Get();
-		if (FileManager.FileExists(*Path) && !FileManager.Delete(*Path, false, true, true))
+		bWritten = !FileManager.FileExists(*Path) || FileManager.Delete(*Path, false, true, true);
+	}
+	else
+	{
+		TArray<FName> Sorted = Pending.Array();
+		Sorted.Sort(FNameLexicalLess());
+		TStringBuilder<4096> Content;
+		Content << TEXT("# Fathom: assets the forced re-audit has not audited yet. Each is re-audited in full by a later run.\n");
+		if (bInProgress)
 		{
-			return false;
+			// Even with nothing left: an empty in-progress list resumes and completes.
+			Content.Appendf(TEXT("%s%d\n"), InProgressPrefix, Revision);
 		}
-		bPendingChanged = false;
-		return true;
+		for (const FName Package : Sorted)
+		{
+			Content << Package << TEXT("\n");
+		}
+		bWritten = AuditWrite::WriteAtomic(Content.ToString(), Path);
 	}
 
-	TArray<FName> Sorted = Pending.Array();
-	Sorted.Sort(FNameLexicalLess());
-	TStringBuilder<4096> Content;
-	Content << TEXT("# Fathom: assets the forced re-audit has not audited yet. Each is re-audited in full by a later run.\n");
-	for (const FName Package : Sorted)
+	if (!bWritten)
 	{
-		Content << Package << TEXT("\n");
-	}
-	if (!AuditWrite::WriteAtomic(Content.ToString(), Path))
-	{
-		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Could not write %s"), *Path);
+		LastFailedWriteTime = Now;
+		UE_CLOG(!bWarnedWriteFailure, LogFathomUELink, Warning, TEXT("Fathom: Could not write %s; retrying every %.0f s"),
+			*Path, FailedWriteBackoffSeconds);
+		bWarnedWriteFailure = true;
 		return false;
 	}
+	LastFailedWriteTime.Reset();
+	bWarnedWriteFailure = false;
 	bPendingChanged = false;
+	ResolvedSinceSave = 0;
+	LastSaveTime = Now;
 	return true;
 }

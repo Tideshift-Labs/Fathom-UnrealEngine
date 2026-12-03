@@ -140,6 +140,14 @@ struct FAuditPackageReadOptions
 	bool bForce = false;
 
 	/**
+	 * Do not hash the file: read only the summary and, with a registry, the
+	 * package data (bForce is implied). For callers that need what the file
+	 * holds but not its hash, such as the reload offer's check on the game
+	 * thread. Result.Hash stays empty.
+	 */
+	bool bSkipHash = false;
+
+	/**
 	 * The run's cancel flag, checked after hashing, so a worker abandoned by
 	 * Deinitialize never calls into the registry. Must outlive the call.
 	 */
@@ -155,7 +163,7 @@ struct FAuditPackageReadResult
 {
 	EAuditPackageReadStatus Status = EAuditPackageReadStatus::ReadFailed;
 
-	/** MD5 of the file, lowercase hex. Set for every status except Missing and ReadFailed. */
+	/** MD5 of the file, lowercase hex. Set for every status except Missing and ReadFailed, unless Options.bSkipHash. */
 	FString Hash;
 
 	/**

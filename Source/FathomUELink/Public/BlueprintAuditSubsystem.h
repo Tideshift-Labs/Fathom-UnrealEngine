@@ -213,30 +213,40 @@ private:
 	/** Records only: OnChangeTick then re-checks the deferrals whose blocking package was unloaded. */
 	void OnPostGarbageCollect();
 
-	/** OnChangeTick: act on what the reload and GC hooks recorded. */
+	/** Records only: a package that went clean (an undo, a revert) may unblock deferrals; OnChangeTick re-checks them. */
+	void OnPackageDirtyStateChanged(UPackage* Package);
+
+	/** OnChangeTick: act on what the reload, GC and dirty-state hooks recorded. */
 	void ProcessResolutions(double Now);
 
 	/**
 	 * Reloaded packages now match their files: re-check them, their
-	 * dependents and the deferrals they blocked (see
-	 * FExternalChangeQueue::OnPackagesReloaded for bExplicit), and clear
-	 * those deferrals. Returns how many packages were queued.
+	 * dependents and the deferrals they blocked, even when not watching
+	 * (see FExternalChangeQueue::OnPackagesReloaded), and clear those
+	 * deferrals. Returns how many packages were queued.
 	 */
-	int32 ResolveReloadedPackages(const TSet<FName>& Reloaded, bool bExplicit);
+	int32 ResolveReloadedPackages(const TSet<FName>& Reloaded);
 
 	/** The notification's view of one blocking package, with its disk check if it is cached for the file's current stat. */
 	FReloadCandidateFacts GetReloadCandidateFacts(FName Package) const;
 
-	/**
-	 * Read the blocking package's file (summary and registry data, as a
-	 * forced entry is read) and cache whether every asset in it is safe to
-	 * load, keyed by the stat. A Blueprint that is not also seeds the load
-	 * guard. Game thread; the read leaks in the engine once per (package, stat).
-	 */
-	void CheckReloadCandidateOnDisk(FName Package);
+	/** Safe to reload in place. See FReloadCandidateFacts::bReloadable. */
+	static bool IsReloadablePackage(const UPackage& Package);
 
-	/** ReloadOffer::Compute on the deferrals, reading at most DiskReadBudget unread candidates first. */
-	FReloadOffer ComputeReloadOffer(int32 DiskReadBudget);
+	/**
+	 * Read the blocking package's file (summary and registry data, no hash)
+	 * and cache whether every asset in it, and every package it imports, is
+	 * safe to load, keyed by the stat. A Blueprint that is not also seeds the
+	 * load guard. Game thread; the read leaks in the engine once per
+	 * (package, stat). Returns the file's size, the read's cost estimate.
+	 */
+	int64 CheckReloadCandidateOnDisk(FName Package);
+
+	/** ReloadOffer::Compute on the deferrals, reading unread candidates first until DiskReadByteBudget bytes of files (at least one). */
+	FReloadOffer ComputeReloadOffer(int64 DiskReadByteBudget);
+
+	/** Fathom.ShowReloadNotification: show the reload notification again after Dismiss. */
+	void ShowReloadNotification();
 
 	/**
 	 * Show, update in place, or dismiss the reload notification. At most once
@@ -369,6 +379,14 @@ private:
 	 * on what else is loading right now. OutReason is set when this returns false.
 	 */
 	static bool IsSafeToLoadAssetsNow(FString& OutReason);
+
+	/**
+	 * A modal window is open or a slow task is running (GWarn's scope stack).
+	 * Normal ticks never see either: only a nested core-ticker tick, which
+	 * some engine modals and long operations pump, does. Part of
+	 * IsSafeToLoadAssetsNow; OutReason, when given, is set if this returns true.
+	 */
+	static bool IsInsideModalOrSlowTask(FString* OutReason = nullptr);
 
 	/**
 	 * Ticker-driven gate in front of every load phase. Returns true only once
@@ -524,6 +542,7 @@ private:
 	/** Registered by Initialize, unregistered by Deinitialize. */
 	IConsoleObject* CancelAuditCommand = nullptr;
 	IConsoleObject* ReauditCommand = nullptr;
+	IConsoleObject* ShowReloadCommand = nullptr;
 
 	// --- External change trigger ---
 	/** Pending changes, the registry event clock, retries and parking. See FExternalChangeQueue. */
@@ -541,7 +560,11 @@ private:
 	/** Set by the notification's Dismiss button; OnChangeTick closes it. */
 	bool bReloadDismissRequested = false;
 
-	/** Inside TryProcessReloadRequest's ReloadPackages: OnChangeTick does nothing, and reload events are Fathom's. */
+	/**
+	 * Inside TryProcessReloadRequest's ReloadPackages: reload events are Fathom's, and
+	 * OnChangeTick does nothing. A guard only: slow tasks do not pump the core
+	 * ticker, but a modal raised meanwhile could (see IsInsideModalOrSlowTask).
+	 */
 	bool bReloadInProgress = false;
 
 	/** Packages reloaded in the current reload batch (PostPackageFixup), not settled yet. */
@@ -552,6 +575,9 @@ private:
 
 	/** Packages Fathom's own Reload reloaded, settled. */
 	TSet<FName> ReloadedByFathom;
+
+	/** Packages that went clean since OnChangeTick last looked: deferrals they blocked are re-checked. */
+	TSet<FName> CleanedPackages;
 
 	/** A garbage collection ran since OnChangeTick last looked: a blocking package may be gone. */
 	bool bGarbageCollected = false;
@@ -651,8 +677,8 @@ private:
 	/** The reload notification is recomputed at most this often. */
 	static constexpr double ReloadNotificationRefreshSeconds = 2.0;
 
-	/** Blocking packages read from disk per notification refresh, so a large sync does not hitch one frame. */
-	static constexpr int32 ReloadDiskReadsPerRefresh = 8;
+	/** Bytes of blocking packages' files read per notification refresh (at least one file), so a large sync does not hitch one frame. */
+	static constexpr int64 ReloadDiskBytesPerRefresh = 32 * 1024 * 1024;
 
 	/**
 	 * GC is count- AND time-gated. The count alone was fine when the bulk re-audit

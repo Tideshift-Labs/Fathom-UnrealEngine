@@ -7,6 +7,7 @@ FReloadOffer ReloadOffer::Compute(const TMap<FName, FDeferral>& Deferrals, TFunc
 	TSet<FName> Offered;
 	TSet<FName> Dirty;
 	TSet<FName> Unsafe;
+	TSet<FName> NotReloadable;
 	TSet<FName> Unread;
 	TSet<FName> Gone;
 
@@ -36,6 +37,11 @@ FReloadOffer ReloadOffer::Compute(const TMap<FName, FDeferral>& Deferrals, TFunc
 			}
 			continue;
 		}
+		if (!Found->bReloadable)
+		{
+			NotReloadable.Add(Blocking);
+			continue;
+		}
 		if (!Found->bLoadSafeOnDisk.IsSet())
 		{
 			Unread.Add(Blocking);
@@ -59,6 +65,7 @@ FReloadOffer ReloadOffer::Compute(const TMap<FName, FDeferral>& Deferrals, TFunc
 	Offer.Packages = Sorted(Offered);
 	Offer.NumDirtyPackages = Dirty.Num();
 	Offer.UnsafePackages = Sorted(Unsafe);
+	Offer.NotReloadablePackages = Sorted(NotReloadable);
 	Offer.NeedsDiskRead = Sorted(Unread);
 	Offer.GoneBlocking = Sorted(Gone);
 	return Offer;

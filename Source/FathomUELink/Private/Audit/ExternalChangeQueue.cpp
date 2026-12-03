@@ -68,12 +68,22 @@ int32 FExternalChangeQueue::RequeueBlockedBy(const TSet<FName>& Blocking, const 
 	return Count;
 }
 
-int32 FExternalChangeQueue::OnPackagesReloaded(const TSet<FName>& Packages, double Now, bool bExplicit)
+int32 FExternalChangeQueue::RequeueResolved(const TSet<FName>& Resolved, const TMap<FName, FDeferral>& Deferrals, double Now)
 {
-	if (!bWatching && !bExplicit)
+	TSet<FName> Blocked;
+	for (const TPair<FName, FDeferral>& Pair : Deferrals)
 	{
-		return 0;
+		const FName Blocking = Pair.Value.BlockingPackage.IsNone() ? Pair.Key : Pair.Value.BlockingPackage;
+		if (Resolved.Contains(Blocking))
+		{
+			Blocked.Add(Pair.Key);
+		}
 	}
+	return OnPackagesReloaded(Blocked, Now);
+}
+
+int32 FExternalChangeQueue::OnPackagesReloaded(const TSet<FName>& Packages, double Now)
+{
 	int32 Count = 0;
 	for (const FName Package : Packages)
 	{
