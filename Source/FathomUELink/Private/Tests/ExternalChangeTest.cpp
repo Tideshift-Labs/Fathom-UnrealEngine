@@ -244,6 +244,9 @@ bool FFathomAuditWitnessTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("A relink with another stat is relinked"), State.FindRecord(Package).Record->bRelinked);
 	TestTrue(TEXT("A relink that differs does not refresh the record"), State.FindRecord(Package).Record->Stat == StatA);
 	TestTrue(TEXT("Nor the linker"), State.FindRecord(Package).Record->Linker == FakeLinker(0x2000));
+	State.RecordEndLoad(Package, StatA, HashOne, FakeLinker(0x2500));
+	TestTrue(TEXT("A later matching relink leaves it relinked"), State.FindRecord(Package).Record->bRelinked);
+	TestEqual(TEXT("And is not counted as benign"), State.GetNumBenignRelinks(), 1);
 
 	// A loaded-path save makes the file match memory again.
 	State.RecordLoadedPathSave(Package, StatB, HashTwo, nullptr);
@@ -313,22 +316,38 @@ bool FFathomAuditWitnessTest::RunTest(const FString& Parameters)
 		// would trip over other tests' garbage.
 		UPackage* const Late = MakeMemoryPackage(Root / TEXT("LateCurve"));
 		Late->SetHasBeenEndLoaded(true);
-		ON_SCOPE_EXIT { ReleasePackage(Late); };
+		// Resident before the registration, ending loading again (a relink) in
+		// the first batch after it, before any other snapshot chance.
+		UPackage* const LateBatch = MakeMemoryPackage(Root / TEXT("LateBatchCurve"));
+		LateBatch->SetHasBeenEndLoaded(true);
+		ON_SCOPE_EXIT
+		{
+			ReleasePackage(Late);
+			ReleasePackage(LateBatch);
+		};
 		{
 			FExternalChangeState ExtensionsOnly({}, /*bIncludeExtensionClasses*/ true);
 			ExtensionsOnly.TakeSnapshot();
 			TestNull(TEXT("Curves are not witnessed before the extension registers"), ExtensionsOnly.FindRecord(Late).Record);
 
+			int32 Broadcasts = 0;
+			const FDelegateHandle RegisteredHandle = FAuditExtensionRegistry::Get().OnExtensionRegistered().AddLambda([&Broadcasts]() { ++Broadcasts; });
 			const FName LateExtension(TEXT("FathomLateWitnessTestExtension"));
 			FAuditExtensionRegistry::FExtension Extension;
 			Extension.Name = LateExtension;
 			Extension.WitnessClasses = { UCurveFloat::StaticClass() };
 			FAuditExtensionRegistry::Get().RegisterExtension(MoveTemp(Extension));
+			FAuditExtensionRegistry::Get().OnExtensionRegistered().Remove(RegisteredHandle);
 			ON_SCOPE_EXIT { FAuditExtensionRegistry::Get().UnregisterExtension(LateExtension); };
+			TestEqual(TEXT("Registration is broadcast"), Broadcasts, 1);
 
-			ExtensionsOnly.SnapshotLateExtensionClasses();
+			UPackage* const Batch[] = { LateBatch };
+			ExtensionsOnly.HandleEndLoad(Batch);
 			const FWitnessLookup Lookup = ExtensionsOnly.FindRecord(Late);
-			TestTrue(TEXT("A resident package of a late class is snapshotted"), Lookup.Record != nullptr && !Lookup.bPostInit);
+			TestTrue(TEXT("A resident package of a late class is snapshotted"), Lookup.Record != nullptr && !Lookup.bPostInit && !Lookup.Record->bRelinked);
+			const FWitnessLookup BatchLookup = ExtensionsOnly.FindRecord(LateBatch);
+			TestTrue(TEXT("One ending loading in that batch is a relinked snapshot record, not a fresh witness"),
+				BatchLookup.Record != nullptr && !BatchLookup.bPostInit && BatchLookup.Record->bRelinked);
 			const int32 Records = ExtensionsOnly.NumSnapshotRecords();
 			ExtensionsOnly.SnapshotLateExtensionClasses();
 			TestEqual(TEXT("Nothing new registered, nothing new recorded"), ExtensionsOnly.NumSnapshotRecords(), Records);
@@ -636,6 +655,18 @@ bool FFathomAuditGateTest::RunTest(const FString& Parameters)
 	if (bHadLinker)
 	{
 		TestTrue(TEXT("A loaded, linked, witnessed package qualifies for the loader reset"), State.QualifiesForLoaderReset(TargetPkg));
+		{
+			// Only clean post-init witnesses with a known stat are reset.
+			FExternalChangeState SnapshotOnly = MakeTestState();
+			SnapshotOnly.RecordSnapshot(TargetPkg, TargetPkg->GetSavedHash(), FLinkerLoad::FindExistingLinkerForPackage(TargetPkg));
+			TestFalse(TEXT("A snapshot record does not qualify"), SnapshotOnly.QualifiesForLoaderReset(TargetPkg));
+			State.MarkRelinked(TargetPkg);
+			TestFalse(TEXT("A relinked record does not qualify"), State.QualifiesForLoaderReset(TargetPkg));
+			State.RecordLoadedPathSave(TargetPkg, TOptional<FAuditFileStat>(), TargetPkg->GetSavedHash(), FLinkerLoad::FindExistingLinkerForPackage(TargetPkg));
+			TestFalse(TEXT("A record with no stat does not qualify"), State.QualifiesForLoaderReset(TargetPkg));
+			State.HandleLoadedPathSave(TargetPkg, TargetFile);
+			TestTrue(TEXT("A save makes it qualify again"), State.QualifiesForLoaderReset(TargetPkg));
+		}
 
 		// (c) on a real load: the end-load recorded the linker the package still has.
 		const FIdentityFacts Live = State.MakeFacts(TargetPkg, TargetFile, FAuditFileStat::Read(TargetFile), nullptr, /*bOpenLoaderLocksFile*/ true);
@@ -988,6 +1019,22 @@ bool FFathomAuditWalkCacheTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("An invalid summary fails"), Cache.GetSummary(FName(TEXT("/Temp/Broken")), Broken, BrokenStat, Summary));
 	TestFalse(TEXT("And is not cached"), Cache.GetSummary(FName(TEXT("/Temp/Broken")), Broken, BrokenStat, Summary));
 	TestEqual(TEXT("Both went to disk"), Cache.NumSummaryReads, 5);
+
+	// Registry closures are cached until invalidated; summaries survive that.
+	{
+		const IAssetRegistry& Registry = IAssetRegistry::GetChecked();
+		const int32 QueriesBefore = Cache.NumRegistryQueries;
+		Cache.GetRegistryClosure(Registry, Package);
+		const int32 QueriesFirst = Cache.NumRegistryQueries;
+		TestTrue(TEXT("A closure queries the registry"), QueriesFirst > QueriesBefore);
+		Cache.GetRegistryClosure(Registry, Package);
+		TestEqual(TEXT("A second closure is cached"), Cache.NumRegistryQueries, QueriesFirst);
+		Cache.InvalidateRegistry();
+		Cache.GetRegistryClosure(Registry, Package);
+		TestTrue(TEXT("Invalidation queries again"), Cache.NumRegistryQueries > QueriesFirst);
+		const int32 ReadsBefore = Cache.NumSummaryReads;
+		TestTrue(TEXT("Summaries survive invalidation"), Cache.GetSummary(Package, File, Moved, Summary) && Cache.NumSummaryReads == ReadsBefore);
+	}
 
 	Cache.Reset();
 	TestEqual(TEXT("Reset clears the counter"), Cache.NumSummaryReads, 0);

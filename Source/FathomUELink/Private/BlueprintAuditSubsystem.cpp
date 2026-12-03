@@ -233,12 +233,16 @@ void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	WalkCache = MakeShared<FReauditWalkCache>();
 	ExternalChange->TakeSnapshot();
 	FCoreUObjectDelegates::OnEndLoadPackage.AddUObject(this, &UBlueprintAuditSubsystem::OnEndLoadPackage);
+	FAuditExtensionRegistry::Get().OnExtensionRegistered().AddUObject(this, &UBlueprintAuditSubsystem::OnAuditExtensionRegistered);
 
 	UPackage::PackageSavedWithContextEvent.AddUObject(this, &UBlueprintAuditSubsystem::OnPackageSaved);
 
 	IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 	AssetRegistry.OnAssetRemoved().AddUObject(this, &UBlueprintAuditSubsystem::OnAssetRemoved);
 	AssetRegistry.OnAssetRenamed().AddUObject(this, &UBlueprintAuditSubsystem::OnAssetRenamed);
+	// Only invalidates the walk's cached dependencies; the re-audit triggers are stage C.
+	AssetRegistry.OnAssetsAdded().AddUObject(this, &UBlueprintAuditSubsystem::OnRegistryAssetsChanged);
+	AssetRegistry.OnAssetsUpdatedOnDisk().AddUObject(this, &UBlueprintAuditSubsystem::OnRegistryAssetsChanged);
 
 	StartRun(EStaleCheckRunKind::Startup);
 
@@ -280,6 +284,7 @@ void UBlueprintAuditSubsystem::Deinitialize()
 	// 2. Remove event delegates (prevents new OnPackageSaved calls)
 	UPackage::PackageSavedWithContextEvent.RemoveAll(this);
 	FCoreUObjectDelegates::OnEndLoadPackage.RemoveAll(this);
+	FAuditExtensionRegistry::Get().OnExtensionRegistered().RemoveAll(this);
 
 	EndProgressNotification();
 
@@ -294,6 +299,8 @@ void UBlueprintAuditSubsystem::Deinitialize()
 		IAssetRegistry& AssetRegistry = FModuleManager::GetModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 		AssetRegistry.OnAssetRemoved().RemoveAll(this);
 		AssetRegistry.OnAssetRenamed().RemoveAll(this);
+		AssetRegistry.OnAssetsAdded().RemoveAll(this);
+		AssetRegistry.OnAssetsUpdatedOnDisk().RemoveAll(this);
 	}
 
 	// 3. Wait on all background futures with a 5-second total timeout
@@ -421,6 +428,20 @@ void UBlueprintAuditSubsystem::OnEndLoadPackage(const FEndLoadPackageContext& Co
 	{
 		ExternalChange->HandleEndLoad(Context.LoadedPackages);
 	}
+}
+
+void UBlueprintAuditSubsystem::OnAuditExtensionRegistered()
+{
+	// Before any later end-load of these classes could be taken for a first load.
+	if (ExternalChange.IsValid())
+	{
+		ExternalChange->SnapshotLateExtensionClasses();
+	}
+}
+
+void UBlueprintAuditSubsystem::OnRegistryAssetsChanged(TConstArrayView<FAssetData> Assets)
+{
+	bRegistryChangedSinceWalk.store(true, std::memory_order_relaxed);
 }
 
 void UBlueprintAuditSubsystem::OnAssetRemoved(const FAssetData& AssetData)
@@ -1000,6 +1021,10 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 
 	// Steps 1-4: the read, the entry's identity if it is resident, and the
 	// dependency walk.
+	if (bRegistryChangedSinceWalk.exchange(false, std::memory_order_relaxed))
+	{
+		WalkCache->InvalidateRegistry();
+	}
 	FReauditGateInputs GateInputs(*ExternalChange, IAssetRegistry::GetChecked(), *WalkCache);
 	GateInputs.bOpenLoaderLocksFile = bOpenLoaderLocksFile;
 	const FReauditGateResult Gate = ReauditGate::CheckBeforeLoad(Entry, GateInputs);
@@ -1134,9 +1159,11 @@ bool UBlueprintAuditSubsystem::TryResetPendingLoaders()
 	{
 		return true;
 	}
-	// ResetLoaders flushes async loading for the linkers it detaches
-	// (Linker.cpp); waiting a tick is cheaper than a flush on the game thread.
-	if (IsAsyncLoading())
+	// The load gate's conditions: ResetLoaders flushes async loading for the
+	// linkers it detaches (Linker.cpp), and the core ticker also pumps inside
+	// modals, mid-load, mid-GC or during PIE. Waiting a tick is cheaper.
+	FString NotSafeReason;
+	if (!IsSafeToLoadAssetsNow(NotSafeReason))
 	{
 		return false;
 	}
@@ -1230,8 +1257,13 @@ void UBlueprintAuditSubsystem::MaybeCollectGarbage()
 	FAssetCompilingManager::Get().ProcessAsyncTasks();
 
 	// PR3b at the GC boundary too, so a long run does not hold its files to
-	// the end. Left for Done while async loading is in flight.
+	// the end. Left for Done while the editor is not idle.
 	TryResetPendingLoaders();
+	// Bound how long a cached closure can lag the registry, whatever its events.
+	if (WalkCache.IsValid())
+	{
+		WalkCache->InvalidateRegistry();
+	}
 
 	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 

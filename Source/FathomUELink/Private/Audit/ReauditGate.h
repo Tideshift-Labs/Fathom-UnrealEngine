@@ -44,8 +44,18 @@ struct FReauditWalkCache
 
 	void Reset();
 
+	/**
+	 * Drop the cached registry dependencies and closures, keeping summaries
+	 * (those are keyed by stat). For registry updates and GC boundaries: a
+	 * closure cached before a dependency's file changed would miss its new edges.
+	 */
+	void InvalidateRegistry();
+
 	/** Summary reads that went to disk. For tests and the run's log. */
 	int32 NumSummaryReads = 0;
+
+	/** Registry dependency queries that missed the cache. For tests. */
+	int32 NumRegistryQueries = 0;
 
 private:
 	TMap<FName, TArray<FName>> RegistryHardDependencies;

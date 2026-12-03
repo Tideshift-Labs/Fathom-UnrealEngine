@@ -209,11 +209,13 @@ public:
 
 	/**
 	 * Snapshot resident packages of extension witness classes registered since
-	 * the last call (optional modules can load after Initialize). Packages in
-	 * Exclude, the end-load being handled, are left to it. Cheap when nothing
-	 * was registered.
+	 * the last call (optional modules can load after Initialize). Called from
+	 * the registry's registration callback, and as a fallback before each
+	 * end-load batch and run. EndingLoad, the batch being handled, counts as
+	 * end-loaded whether or not the engine has flagged it yet. Cheap when
+	 * nothing was registered.
 	 */
-	void SnapshotLateExtensionClasses(TConstArrayView<UPackage*> Exclude = {});
+	void SnapshotLateExtensionClasses(TConstArrayView<UPackage*> EndingLoad = {});
 
 	/** OnEndLoadPackage: record or update a witness for each package in the witness class set. */
 	void HandleEndLoad(TConstArrayView<UPackage*> Packages);
@@ -264,7 +266,9 @@ public:
 	/**
 	 * PR3b's allowlist: the package has a linker, is fully loaded, and its
 	 * primary asset is in the witness class set, whose types carry no large
-	 * bulk payloads for ResetLoaders to pull in.
+	 * bulk payloads for ResetLoaders to pull in. And its record is a clean
+	 * post-init witness with a known stat, so the relink its next import causes
+	 * is benign.
 	 */
 	bool QualifiesForLoaderReset(const UPackage* Package) const;
 

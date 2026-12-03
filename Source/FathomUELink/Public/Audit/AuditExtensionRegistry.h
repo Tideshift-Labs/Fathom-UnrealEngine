@@ -106,7 +106,12 @@ struct FATHOMUELINK_API FAuditExtensionRegistry
 	/** Bumped by every RegisterExtension, so a consumer can tell new witness classes arrived. */
 	uint32 GetGeneration() const { return Generation; }
 
+	/** Broadcast after every RegisterExtension, on the registering thread (module startup: the game thread). */
+	DECLARE_MULTICAST_DELEGATE(FOnExtensionRegistered);
+	FOnExtensionRegistered& OnExtensionRegistered() { return ExtensionRegistered; }
+
 private:
 	TArray<FExtension> Extensions;
 	uint32 Generation = 0;
+	FOnExtensionRegistered ExtensionRegistered;
 };

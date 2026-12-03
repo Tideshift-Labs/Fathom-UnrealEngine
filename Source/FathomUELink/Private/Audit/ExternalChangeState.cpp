@@ -312,7 +312,7 @@ void FExternalChangeState::TakeSnapshot()
 		Snapshot.Num(), FPlatformTime::Seconds() - StartTime);
 }
 
-void FExternalChangeState::SnapshotLateExtensionClasses(TConstArrayView<UPackage*> Exclude)
+void FExternalChangeState::SnapshotLateExtensionClasses(TConstArrayView<UPackage*> EndingLoad)
 {
 	const FAuditExtensionRegistry& Registry = FAuditExtensionRegistry::Get();
 	if (!bIncludeExtensionClasses || Registry.GetGeneration() == SnapshottedExtensionGeneration)
@@ -346,7 +346,7 @@ void FExternalChangeState::SnapshotLateExtensionClasses(TConstArrayView<UPackage
 	for (TObjectIterator<UPackage> It; It; ++It)
 	{
 		UPackage* Package = *It;
-		if (!Package->GetHasBeenEndLoaded() || Exclude.Contains(Package) || FindRecord(Package).Record != nullptr)
+		if ((!Package->GetHasBeenEndLoaded() && !EndingLoad.Contains(Package)) || FindRecord(Package).Record != nullptr)
 		{
 			continue;
 		}
@@ -363,6 +363,9 @@ void FExternalChangeState::SnapshotLateExtensionClasses(TConstArrayView<UPackage
 
 void FExternalChangeState::HandleEndLoad(TConstArrayView<UPackage*> Packages)
 {
+	// A registration that slipped past the registry callback: this batch's packages
+	// of a newly covered class are snapshotted too, so their end-load below
+	// marks them relinked instead of making a fresh witness.
 	SnapshotLateExtensionClasses(Packages);
 	for (UPackage* Package : Packages)
 	{
@@ -416,7 +419,9 @@ void FExternalChangeState::RecordEndLoad(UPackage* Package, const TOptional<FAud
 	{
 		// A relink re-stamps the saved hash from the file without reserializing
 		// the loaded exports, so it is benign only if the file is the same one.
-		if (StatMatches(Witness->Stat, Stat) && Witness->SavedHash == SavedHash)
+		// A relinked record stays so until a save: a later match proves nothing
+		// about the exports it already holds.
+		if (!Witness->bRelinked && StatMatches(Witness->Stat, Stat) && Witness->SavedHash == SavedHash)
 		{
 			Witness->Linker = Linker;
 			++NumBenignRelinks;
@@ -535,6 +540,15 @@ FLoadCapture FExternalChangeState::EndCapture()
 
 bool FExternalChangeState::QualifiesForLoaderReset(const UPackage* Package) const
 {
+	// Only a clean post-init witness with a known stat: its next import relinks it
+	// benignly. A snapshot record, a relinked one, or one with no stat would turn
+	// unverifiable on that relink, and every later entry depending on it would
+	// defer or retry.
+	const FWitnessLookup Lookup = FindRecord(Package);
+	if (Lookup.Record == nullptr || !Lookup.bPostInit || Lookup.Record->bRelinked || !HasKnownStat(Lookup.Record->Stat))
+	{
+		return false;
+	}
 	return Package != nullptr
 		&& FLinkerLoad::FindExistingLinkerForPackage(Package) != nullptr
 		&& Package->IsFullyLoaded()

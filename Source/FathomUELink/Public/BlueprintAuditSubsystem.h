@@ -130,6 +130,12 @@ private:
 	/** Record load witnesses. Broadcast on the game thread, inside load flushes. */
 	void OnEndLoadPackage(const FEndLoadPackageContext& Context);
 
+	/** An optional module registered an extension: snapshot its witness classes' resident packages now. */
+	void OnAuditExtensionRegistered();
+
+	/** Registry assets added or updated on disk: the walk's cached dependencies may be stale. Any thread. */
+	void OnRegistryAssetsChanged(TConstArrayView<FAssetData> Assets);
+
 	/** Delete the audit file when a Blueprint asset is removed from the project. */
 	void OnAssetRemoved(const FAssetData& AssetData);
 
@@ -174,12 +180,12 @@ private:
 	 * pulled in, as the engine does before source control operations. Once per
 	 * run (and at GC boundaries), not per entry: a later entry importing a reset
 	 * package relinks it, which costs a reload of its summary and reopens the
-	 * file anyway. Done now unless async loading is in flight, which
-	 * ResetLoaders would flush; then on a later tick.
+	 * file anyway. Done now if IsSafeToLoadAssetsNow holds (ResetLoaders would
+	 * flush async loading); otherwise on a later tick.
 	 */
 	void ReleaseRunLoaders();
 
-	/** Reset the pending packages that still qualify. False, keeping them, while async loading is in flight. */
+	/** Reset the pending packages that still qualify. False, keeping them, while IsSafeToLoadAssetsNow does not hold. */
 	bool TryResetPendingLoaders();
 
 	/**
@@ -362,6 +368,9 @@ private:
 
 	/** The dependency walk's cache, reset per run. */
 	TSharedPtr<FReauditWalkCache> WalkCache;
+
+	/** Set by registry events, consumed on the game thread before each walk. */
+	std::atomic<bool> bRegistryChangedSinceWalk{ false };
 
 	/** Clause (c)'s environment, evaluated once per run. */
 	bool bOpenLoaderLocksFile = false;

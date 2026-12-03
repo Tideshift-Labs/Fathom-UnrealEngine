@@ -43,6 +43,7 @@ const TArray<FName>& FReauditWalkCache::GetRegistryHardDependencies(const IAsset
 	{
 		return *Cached;
 	}
+	++NumRegistryQueries;
 	TArray<FName> Dependencies;
 	Registry.GetDependencies(Package, Dependencies, UE::AssetRegistry::EDependencyCategory::Package,
 		UE::AssetRegistry::FDependencyQuery(UE::AssetRegistry::EDependencyQuery::Hard));
@@ -102,12 +103,18 @@ bool FReauditWalkCache::GetSummary(FName Package, const FString& Path, const FAu
 	return true;
 }
 
-void FReauditWalkCache::Reset()
+void FReauditWalkCache::InvalidateRegistry()
 {
 	RegistryHardDependencies.Reset();
 	RegistryClosures.Reset();
+}
+
+void FReauditWalkCache::Reset()
+{
+	InvalidateRegistry();
 	Summaries.Reset();
 	NumSummaryReads = 0;
+	NumRegistryQueries = 0;
 }
 
 TArray<FName> ReauditGate::BuildClosure(FName EntryPackage, const FDiskPackageInfo& Disk, const IAssetRegistry& Registry, FReauditWalkCache& Cache)
