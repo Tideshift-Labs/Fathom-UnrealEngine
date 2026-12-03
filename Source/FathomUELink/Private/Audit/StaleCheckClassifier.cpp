@@ -246,8 +246,6 @@ EDiskPackageVerdict FStaleCheckClassifier::ClassifyDiskPackage(TConstArrayView<F
 		return EDiskPackageVerdict::Delete;
 	}
 
-	// An entry wins over an unknown class: any asset loads the package, and the
-	// re-audit selects the audited object from the loaded package anyway.
 	TArray<FStaleCheckEntry> Entries;
 	bool bAnyUnknown = false;
 	for (const FAssetData& Asset : DiskAssets)
@@ -259,6 +257,12 @@ EDiskPackageVerdict FStaleCheckClassifier::ClassifyDiskPackage(TConstArrayView<F
 			Entries.Add(MoveTemp(Entry));
 			break;
 		case EStaleCheckClassification::UnknownClass:
+			// The primary asset is what the audit is normally written for; until
+			// its class is known, auditing another asset could pick the wrong one.
+			if (&Asset == Primary)
+			{
+				return EDiskPackageVerdict::Retry;
+			}
 			bAnyUnknown = true;
 			break;
 		default:
@@ -266,6 +270,8 @@ EDiskPackageVerdict FStaleCheckClassifier::ClassifyDiskPackage(TConstArrayView<F
 		}
 	}
 
+	// An entry wins over an unknown secondary asset: any asset loads the
+	// package, and the re-audit selects the audited object after the load.
 	if (!Entries.IsEmpty())
 	{
 		DedupeByPackage(Entries);

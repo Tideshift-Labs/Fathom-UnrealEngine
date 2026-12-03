@@ -2,9 +2,11 @@
 
 #include "CoreMinimal.h"
 #include "AssetRegistry/AssetData.h"
-#include "Audit/AuditWrite.h"
+#include "Audit/AuditFileStat.h"
 #include "IO/IoHash.h"
 #include "UObject/ObjectVersion.h"
+
+#include <atomic>
 
 class FArchive;
 class IAssetRegistry;
@@ -62,9 +64,10 @@ struct FDiskPackageInfo
 	TArray<FAssetData> Assets;
 
 	/**
-	 * Packages the file imports or references, unflagged: a superset of its hard
-	 * dependencies. For a renamed package, entries that resolve to no file are
-	 * dropped, since they likely name siblings under their old paths.
+	 * Packages the file imports or references, without dependency flags, so
+	 * soft references and editor-only imports are included: a superset of its
+	 * hard dependencies. For a renamed package, entries that resolve to no file
+	 * are dropped, since they likely name siblings under their old paths.
 	 */
 	TArray<FName> Dependencies;
 
@@ -102,6 +105,9 @@ enum class EAuditPackageReadStatus : uint8
 	/** The package data was read and the summary is invalid (truncated, garbage, too new). */
 	InvalidSummary,
 
+	/** Options.Cancel was set after hashing; nothing past the hash was read. */
+	Cancelled,
+
 	/**
 	 * The registry read returned no assets. It fails on missing, invalid or
 	 * newer custom versions and on a licensee mismatch, and a valid package
@@ -133,6 +139,12 @@ struct FAuditPackageReadOptions
 	/** Read the package data even when the hash matches. */
 	bool bForce = false;
 
+	/**
+	 * The run's cancel flag, checked after hashing, so a worker abandoned by
+	 * Deinitialize never calls into the registry. Must outlive the call.
+	 */
+	const std::atomic<bool>* Cancel = nullptr;
+
 #if WITH_DEV_AUTOMATION_TESTS
 	/** Tests only: runs after the reads, with the file still open, before the second stat. */
 	TFunction<void()> TestHookBeforeFinalStat;
@@ -146,7 +158,11 @@ struct FAuditPackageReadResult
 	/** MD5 of the file, lowercase hex. Set for every status except Missing and ReadFailed. */
 	FString Hash;
 
-	/** Stat is set except for Missing and ReadFailed; the rest only when Disk.bHasPackageData. */
+	/**
+	 * Disk.Stat is the stat before the read, set for every status except
+	 * Missing and ReadFailed; it is the file's current stat only when Status is
+	 * Ok. The rest of Disk is filled only when Disk.bHasPackageData.
+	 */
 	FDiskPackageInfo Disk;
 
 	/** Worth trying again later: the file may be mid-write or its read failed. */
@@ -165,7 +181,10 @@ namespace AuditPackageRead
 	 */
 	FAuditPackageSummary ReadSummary(FArchive& Reader);
 
-	/** ReadSummary on the file at Path, through FAuditFileUtils::OpenSharedReader. Any thread. */
+	/**
+	 * ReadSummary on the file at Path, through FAuditFileUtils::OpenSharedReader.
+	 * Returns no stat: a caller that caches by stat must stat around it. Any thread.
+	 */
 	FAuditPackageSummary ReadSummaryFromFile(const FString& Path);
 
 	/**
@@ -177,13 +196,21 @@ namespace AuditPackageRead
 	 *    registry data with dependencies, renamed to the path's package name;
 	 * 4. stat again; any change is Status Changed.
 	 * Any thread. Nothing here touches UObjects.
+	 *
+	 * Step 3 leaks: the engine's LoadPackageRegistryData leaks the FAssetData it
+	 * reads, on every version (see "Carried into PR5" in
+	 * docs/technical/external-change-reaudit-plan.md).
+	 * Keep package data reads to changed or forced files, never a whole-project
+	 * sweep.
 	 */
 	FAuditPackageReadResult ReadPackage(const FString& FilePath, const FAuditPackageReadOptions& Options);
 
 	/**
 	 * Rebuild registry data read from a file under PackageName, keeping the
 	 * asset names, classes, tags and flags. Returns true if any asset was saved
-	 * under another package name. The class path is never relocated.
+	 * under another package name. The class path is never relocated, and
+	 * neither are tag values: GeneratedClass, ParentClass and other path tags
+	 * still name the saved package.
 	 */
 	bool RelocateAssets(TArray<FAssetData>& Assets, FName PackageName);
 }

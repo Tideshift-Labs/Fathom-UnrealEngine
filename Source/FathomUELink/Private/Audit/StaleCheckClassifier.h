@@ -44,8 +44,8 @@ enum class EDiskPackageVerdict : uint8
 	Load,
 
 	/**
-	 * Not yet decidable: the read found no assets (it failed), or the only
-	 * candidates have a class the registry does not know yet.
+	 * Not yet decidable: the read found no assets (it failed), or the primary
+	 * asset, or every other candidate, has a class the registry does not know yet.
 	 */
 	Retry,
 
@@ -103,10 +103,10 @@ struct FStaleCheckClassifier
 	 * Judge one package from its assets as read from disk (all in the same
 	 * package), in order:
 	 * - source absent, or its primary asset a redirector: Delete;
-	 * - no assets: Retry (the read failed);
+	 * - no assets, or the primary asset's class unknown: Retry;
 	 * - any asset that TryMakeEntry accepts: Load, with the entry DedupeByPackage
 	 *   would keep in OutEntry;
-	 * - any UnknownClass: Retry;
+	 * - any other UnknownClass: Retry;
 	 * - otherwise NotAudited, which the caller decides about.
 	 * The primary asset is the one DedupeByPackage ranks first. Game thread
 	 * only, like TryMakeEntry. OutEntry is written only for Load.

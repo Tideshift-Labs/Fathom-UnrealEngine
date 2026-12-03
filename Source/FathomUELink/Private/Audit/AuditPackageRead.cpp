@@ -67,6 +67,10 @@ namespace
 		}
 
 		// The engine's own package reader, as the gatherer runs it on its threads.
+		// It leaks one heap FAssetData per asset read (UE::AssetRegistry::Utils::
+		// ReadAssetFile resets its pointer list before the delete loop, 5.5-5.8).
+		// The alternative, FPackageReader, is in AssetRegistry/Internal, which a
+		// project build cannot include. So callers keep these reads rare.
 		Reader.Seek(0);
 		IAssetRegistry::FLoadPackageRegistryData Data(/*bInGetDependencies*/ true);
 		Options.AssetRegistry->LoadPackageRegistryData(Reader, Data);
@@ -99,12 +103,23 @@ FAuditPackageSummary AuditPackageRead::ReadSummary(FArchive& Reader)
 		return Result;
 	}
 
+	// Every binary save ends with the tag: after the exports, or as the last
+	// field of the package trailer's footer. A partial copy does not. Checked
+	// first so a cut-off file never drives the summary's allocations.
+	uint32 TailTag = 0;
+	Reader.Seek(Size - sizeof(TailTag));
+	Reader.Serialize(&TailTag, sizeof(TailTag));
+	if (Reader.IsError() || TailTag != PACKAGE_FILE_TAG)
+	{
+		return Result;
+	}
+
 	Reader.Seek(0);
 	FPackageFileSummary Summary;
 	Reader << Summary;
 
-	// The summary resets the versions to zero when they are too new, so the
-	// too-old test catches both.
+	// On 5.6+ the summary resets the versions to zero when they are too new, so
+	// the too-old test catches it there; 5.5 keeps them for IsFileVersionTooNew.
 	if (Reader.IsError()
 		|| Summary.Tag != PACKAGE_FILE_TAG
 		|| !Summary.IsFileVersionValid()
@@ -114,16 +129,6 @@ FAuditPackageSummary AuditPackageRead::ReadSummary(FArchive& Reader)
 		|| Summary.TotalHeaderSize <= 0
 		|| Summary.TotalHeaderSize > Size
 		|| Summary.PayloadTocOffset > Size)
-	{
-		return Result;
-	}
-
-	// Every binary package ends with the tag: after the exports, or as the last
-	// field of the package trailer's footer. A partial copy does not.
-	uint32 TailTag = 0;
-	Reader.Seek(Size - sizeof(TailTag));
-	Reader.Serialize(&TailTag, sizeof(TailTag));
-	if (Reader.IsError() || TailTag != PACKAGE_FILE_TAG)
 	{
 		return Result;
 	}
@@ -174,6 +179,12 @@ FAuditPackageReadResult AuditPackageRead::ReadPackage(const FString& FilePath, c
 	if (Result.Hash.IsEmpty())
 	{
 		Result.Status = EAuditPackageReadStatus::ReadFailed;
+		return Result;
+	}
+
+	if (Options.Cancel != nullptr && Options.Cancel->load(std::memory_order_relaxed))
+	{
+		Result.Status = EAuditPackageReadStatus::Cancelled;
 		return Result;
 	}
 
@@ -235,6 +246,13 @@ bool AuditPackageRead::RelocateAssets(TArray<FAssetData>& Assets, FName PackageN
 
 		Asset.PackageName = PackageName;
 		Asset.PackagePath = NewPath;
+
+#if WITH_EDITORONLY_DATA
+		// Deprecated since 5.1 but still filled by the engine on 5.5-5.8.
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
+		Asset.ObjectPath = FName(*Asset.GetObjectPathString());
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
+#endif
 	}
 	return bRenamed;
 }

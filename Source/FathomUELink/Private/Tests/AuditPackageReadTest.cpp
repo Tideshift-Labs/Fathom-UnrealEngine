@@ -39,7 +39,8 @@ namespace
 		FName PackageName;
 		bool bSaved = false;
 
-		FSavedPackageFixture()
+		/** bAsAsset false saves the object without RF_Public, so the package has no assets. */
+		explicit FSavedPackageFixture(bool bAsAsset = true)
 		{
 			Dir = FPaths::ConvertRelativePathToFull(
 				FPaths::AutomationTransientDir() / TEXT("FathomPackageRead") / FGuid::NewGuid().ToString());
@@ -53,7 +54,7 @@ namespace
 			PackageName = FName(*Name);
 
 			UPackage* Package = CreatePackage(*Name);
-			UCurveFloat* Curve = NewObject<UCurveFloat>(Package, SavedAssetName, RF_Public | RF_Standalone);
+			UCurveFloat* Curve = NewObject<UCurveFloat>(Package, SavedAssetName, bAsAsset ? RF_Public | RF_Standalone : RF_Standalone);
 			Curve->FloatCurve.AddKey(0.0f, 1.0f);
 
 			FSavePackageArgs Args;
@@ -175,9 +176,9 @@ bool FFathomAuditPackageSummaryTest::RunTest(const FString& Parameters)
 		{
 			Byte = static_cast<uint8>(Stream.RandRange(0, 255));
 		}
-		WriteUInt32(Bytes, 0, 0);
+		WriteUInt32(Bytes, 0, PACKAGE_FILE_TAG);
 	});
-	TestFalse(TEXT("Random bytes are invalid"), AuditPackageRead::ReadSummaryFromFile(Random).bValid);
+	TestFalse(TEXT("Random bytes after a valid start tag are invalid"), AuditPackageRead::ReadSummaryFromFile(Random).bValid);
 
 	const FString Tiny = Fixture.WriteVariant(TEXT("Tiny"), [](TArray<uint8>& Bytes) { Bytes.SetNum(8); });
 	TestFalse(TEXT("A file too small for a summary is invalid"), AuditPackageRead::ReadSummaryFromFile(Tiny).bValid);
@@ -292,6 +293,66 @@ bool FFathomAuditPackageReadTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Missing has no hash"), Missing.Hash.IsEmpty());
 	}
 
+	// Cancelled after hashing: no package data read.
+	{
+		const std::atomic<bool> bCancelled{true};
+		FAuditPackageReadOptions Options = ForcedRead();
+		Options.Cancel = &bCancelled;
+		const FAuditPackageReadResult Read = AuditPackageRead::ReadPackage(Fixture.File, Options);
+		TestTrue(TEXT("A cancelled read is Cancelled"), Read.Status == EAuditPackageReadStatus::Cancelled);
+		TestFalse(TEXT("A cancelled read skips the package data"), Read.Disk.bHasPackageData);
+		TestFalse(TEXT("Cancelled is not retried"), Read.NeedsRetry());
+	}
+
+	// Under no mounted root: no package name to read it as.
+	{
+		const FString Outside = FPaths::ConvertRelativePathToFull(
+			FPaths::ProjectIntermediateDir() / TEXT("FathomPackageRead") / FGuid::NewGuid().ToString() / TEXT("Outside.uasset"));
+		ON_SCOPE_EXIT { IFileManager::Get().DeleteDirectory(*FPaths::GetPath(Outside), false, true); };
+		IFileManager::Get().Copy(*Outside, *Fixture.File);
+		FString Unused;
+		if (FPackageName::TryConvertFilenameToLongPackageName(Outside, Unused))
+		{
+			AddInfo(TEXT("Intermediate is mounted here; skipping the InvalidPath check"));
+		}
+		else
+		{
+			TestTrue(TEXT("An unmounted path is InvalidPath"),
+				AuditPackageRead::ReadPackage(Outside, ForcedRead()).Status == EAuditPackageReadStatus::InvalidPath);
+		}
+	}
+
+	// A valid package with no assets.
+	{
+		const FSavedPackageFixture NoAssets(/*bAsAsset*/ false);
+		if (TestTrue(TEXT("Saved a package without assets"), NoAssets.bSaved))
+		{
+			const FAuditPackageReadResult Read = AuditPackageRead::ReadPackage(NoAssets.File, ForcedRead());
+			TestTrue(TEXT("A package without assets is NoAssets"), Read.Status == EAuditPackageReadStatus::NoAssets);
+			TestTrue(TEXT("Its summary is still valid"), Read.Disk.Summary.bValid);
+			TestTrue(TEXT("NoAssets is retried"), Read.NeedsRetry());
+		}
+	}
+
+	// A non-top-level asset's outer path moves with its package.
+	{
+		const FName OldName(TEXT("/Game/FathomTest/Old/MapPkg"));
+		const FName NewName(TEXT("/Game/FathomTest/New/MapPkg"));
+		FAssetData Inner(OldName, FName(TEXT("/Game/FathomTest/Old")), FName(TEXT("InnerAsset")), CurveClass);
+		Inner.SetOptionalOuterPathName(FName(TEXT("/Game/FathomTest/Old/MapPkg.MapPkg:PersistentLevel")));
+		TArray<FAssetData> Assets = { Inner };
+		TestTrue(TEXT("Relocating reports the rename"), AuditPackageRead::RelocateAssets(Assets, NewName));
+		TestEqual(TEXT("Outer path relocated"), Assets[0].GetOptionalOuterPathName().ToString(),
+			FString(TEXT("/Game/FathomTest/New/MapPkg.MapPkg:PersistentLevel")));
+		TestEqual(TEXT("Inner object path relocated"), Assets[0].GetObjectPathString(),
+			FString(TEXT("/Game/FathomTest/New/MapPkg.MapPkg:PersistentLevel.InnerAsset")));
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
+		TestEqual(TEXT("Deprecated ObjectPath relocated"), Assets[0].ObjectPath.ToString(), Assets[0].GetObjectPathString());
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
+		TestFalse(TEXT("Not a top-level asset"), Assets[0].IsTopLevelAsset());
+		TestFalse(TEXT("Relocating again changes nothing"), AuditPackageRead::RelocateAssets(Assets, NewName));
+	}
+
 	// The read's assets go straight into the disk verdict: a curve has no auditor.
 	{
 		TSet<FTopLevelAssetPath> BlueprintClasses;
@@ -351,9 +412,13 @@ bool FFathomAuditDiskVerdictTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("The entry is a DataAsset"), static_cast<int32>(Entry.AssetType), static_cast<int32>(EAuditAssetType::DataAsset));
 
 	TestTrue(TEXT("An unknown class retries"), Verdict({ Make(TEXT("DiskPkg"), UnknownClass) }, true) == EDiskPackageVerdict::Retry);
-	TestTrue(TEXT("An entry wins over an unknown class"),
-		Verdict({ Make(TEXT("DiskPkg"), UnknownClass), Other }, true, &Entry) == EDiskPackageVerdict::Load);
-	TestEqual(TEXT("The known asset is loaded"), Entry.Asset.AssetName.ToString(), Other.AssetName.ToString());
+	TestTrue(TEXT("An unknown primary asset retries even beside a known one"),
+		Verdict({ Other, Make(TEXT("DiskPkg"), UnknownClass) }, true) == EDiskPackageVerdict::Retry);
+	TestTrue(TEXT("An entry wins over an unknown secondary asset"),
+		Verdict({ Make(TEXT("OtherUnknown"), UnknownClass), Main }, true, &Entry) == EDiskPackageVerdict::Load);
+	TestEqual(TEXT("The known asset is loaded"), Entry.Asset.AssetName.ToString(), Main.AssetName.ToString());
+	TestTrue(TEXT("Only unknown secondary assets retry"),
+		Verdict({ Make(TEXT("OtherUnknown"), UnknownClass), Make(TEXT("DiskPkg"), TextureClass) }, true) == EDiskPackageVerdict::Retry);
 
 	TestTrue(TEXT("A class no auditor takes is NotAudited, not Delete"),
 		Verdict({ Make(TEXT("DiskPkg"), TextureClass) }, true) == EDiskPackageVerdict::NotAudited);

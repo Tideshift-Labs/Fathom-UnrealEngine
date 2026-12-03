@@ -8,6 +8,7 @@
 #include "Framework/Notifications/NotificationManager.h"
 #include "BlueprintAuditor.h"
 #include "Audit/AuditExtensionRegistry.h"
+#include "Audit/AuditFileStat.h"
 
 #include <atomic>
 
@@ -73,11 +74,12 @@ struct FStaleCheckEntry
 	/** Set by Phase 2: the source hash this entry was found stale against. */
 	FString CurrentHash;
 
+	/** Set by Phase 2 when its read succeeded and the file held still: the stat CurrentHash belongs to. */
+	TOptional<FAuditFileStat> Stat;
+
 	/**
-	 * Set by Phase 2 when its read of the file succeeded and the file held
-	 * still: the stat CurrentHash belongs to, plus, for a forced entry, the
-	 * package as read from disk (a forced entry whose package data could not
-	 * be read gets none). Shared and immutable once set.
+	 * Set by Phase 2 alongside Stat, and only when the package data was read
+	 * (a forced entry): the package as read from disk. Shared and immutable.
 	 */
 	TSharedPtr<const FDiskPackageInfo> Disk;
 

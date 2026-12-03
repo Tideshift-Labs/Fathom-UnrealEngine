@@ -173,6 +173,7 @@ namespace
 			ReadOptions.AssetRegistry = AssetRegistry;
 			ReadOptions.PackageName = Entry.Asset.PackageName;
 			ReadOptions.bForce = Entry.bForce;
+			ReadOptions.Cancel = &bCancel.Get();
 			FAuditPackageReadResult Read = AuditPackageRead::ReadPackage(Entry.SourcePath, ReadOptions);
 			if (Read.Hash.IsEmpty())
 			{
@@ -188,7 +189,11 @@ namespace
 				// before: ExpectedHash guards the write. It just carries no disk data.
 				if (Read.Status == EAuditPackageReadStatus::Ok)
 				{
-					Entry.Disk = MakeShared<const FDiskPackageInfo>(MoveTemp(Read.Disk));
+					Entry.Stat = Read.Disk.Stat;
+					if (Read.Disk.bHasPackageData)
+					{
+						Entry.Disk = MakeShared<const FDiskPackageInfo>(MoveTemp(Read.Disk));
+					}
 				}
 				StaleResults.Add(MoveTemp(Entry));
 			}
