@@ -88,8 +88,10 @@ struct FATHOMUELINK_API FAuditExtensionRegistry
 		/**
 		 * Classes whose assets the audits read across packages (an extension's
 		 * own asset base classes included), for verifying loaded content against
-		 * disk. Nothing reads it yet. Native classes only: a Blueprint class can be
-		 * unloaded or recompiled, and RegisterExtension drops one with an ensure.
+		 * disk: packages whose primary asset is one get load witnesses, and the
+		 * re-audit checks them when resident in an entry's dependencies. Native
+		 * classes only: a Blueprint class can be unloaded or recompiled, and
+		 * RegisterExtension drops one with an ensure.
 		 */
 		TArray<UClass*> WitnessClasses;
 	};

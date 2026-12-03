@@ -14,10 +14,14 @@
 
 #include "BlueprintAuditSubsystem.generated.h"
 
+class FExternalChangeState;
 class IAssetRegistry;
 class IConsoleObject;
+class UPackage;
 struct FAuditWriteState;
 struct FDiskPackageInfo;
+struct FEndLoadPackageContext;
+struct FReauditWalkCache;
 
 /** State machine phases for the startup stale check. */
 enum class EStaleCheckPhase : uint8
@@ -78,8 +82,9 @@ struct FStaleCheckEntry
 	TOptional<FAuditFileStat> Stat;
 
 	/**
-	 * Set by Phase 2 alongside Stat, and only when the package data was read
-	 * (a forced entry): the package as read from disk. Shared and immutable.
+	 * Set by Phase 2 alongside Stat: the package as read from disk, which the
+	 * re-audit gate needs. Read for stale and forced entries only, never for a
+	 * fresh one. Shared and immutable.
 	 */
 	TSharedPtr<const FDiskPackageInfo> Disk;
 
@@ -122,6 +127,9 @@ public:
 private:
 	void OnPackageSaved(const FString& PackageFileName, UPackage* Package, FObjectPostSaveContext ObjectSaveContext);
 
+	/** Record load witnesses. Broadcast on the game thread, inside load flushes. */
+	void OnEndLoadPackage(const FEndLoadPackageContext& Context);
+
 	/** Delete the audit file when a Blueprint asset is removed from the project. */
 	void OnAssetRemoved(const FAssetData& AssetData);
 
@@ -151,11 +159,26 @@ private:
 	void FilterUnloadableStaleEntries();
 
 	/**
-	 * Re-audit a single stale entry on the game thread: LoadObject + Gather + dispatch
-	 * background serialize/write. Always called one entry per ticker callback so the
-	 * engine tick keeps running between entries.
+	 * Re-audit a single stale entry on the game thread: the re-audit gate, then
+	 * LoadObject + Gather + dispatch background serialize/write, then PR3b's
+	 * loader reset. Always called one entry per ticker callback so the engine
+	 * tick keeps running between entries.
 	 */
 	void ProcessSingleStaleEntry(const FStaleCheckEntry& Entry);
+
+	/** Count a retry for the package and log it. The run leaves the entry; the next run checks it again. */
+	void NoteRetry(FName Package, const FString& Reason);
+
+	/**
+	 * PR3b: release the file handles of witnessed packages Fathom's own loads
+	 * pulled in, as the engine does before source control operations. Done now
+	 * unless async loading is in flight, which ResetLoaders would flush; then
+	 * on a later tick.
+	 */
+	void QueueLoaderReset(TArray<TWeakObjectPtr<UPackage>>&& Packages);
+
+	/** Reset the pending packages that still qualify. False, keeping them, while async loading is in flight. */
+	bool TryResetPendingLoaders();
 
 	/**
 	 * Status-bar progress notification for long runs. Deliberately not an
@@ -231,11 +254,12 @@ private:
 	/**
 	 * Serialize and write on a worker, through the verified write: a newer
 	 * dispatch for the same package supersedes this one, a non-empty
-	 * ExpectedHash must match the serialized Hash: line, and with
-	 * a non-empty StatSourcePath that file must be unchanged since dispatch.
-	 * Shared by OnPackageSaved and stale check Phase 3.
+	 * ExpectedHash must match the serialized Hash: line, and with a non-empty
+	 * StatSourcePath that file must still have ExpectedStat or, if that is
+	 * unset, its stat at dispatch. Shared by OnPackageSaved and stale check Phase 3.
 	 */
-	void DispatchWrite(FAuditWriteTask&& Task, const FString& ExpectedHash, const FString& StatSourcePath);
+	void DispatchWrite(FAuditWriteTask&& Task, const FString& ExpectedHash, const FString& StatSourcePath,
+		const TOptional<FAuditFileStat>& ExpectedStat = {});
 
 	/**
 	 * Remove completed futures from PendingFutures, and block until the in-flight
@@ -265,8 +289,14 @@ private:
 	int32 StaleReAuditedCount = 0;
 	int32 StaleFailedCount = 0;
 
-	/** Stale entries left for an on-save audit: saved during the run, or unsaved changes. */
+	/** Stale entries left for an on-save audit (saved during the run, or unsaved changes), or skipped by the load guard. */
 	int32 StaleSkippedCount = 0;
+
+	/** Stale entries the re-audit gate deferred: resident content it could not match to the file. */
+	int32 StaleDeferredCount = 0;
+
+	/** Stale entries left for a later run because a read, a load or a file was not settled. */
+	int32 StaleRetryCount = 0;
 	int32 AssetsSinceGC = 0;
 	int32 TickFrameCounter = 0;
 	double StaleCheckStartTime = 0.0;
@@ -316,6 +346,24 @@ private:
 
 	/** Packages saved since the current run's list was built. Their on-save audit wins. */
 	TSet<FName> PackagesSavedDuringRun;
+
+	// --- External change re-audit ---
+	/** Load witnesses, the pre-init snapshot, deferrals and retry counts. See FExternalChangeState. */
+	TSharedPtr<FExternalChangeState> ExternalChange;
+
+	/** The dependency walk's cache, reset per run. */
+	TSharedPtr<FReauditWalkCache> WalkCache;
+
+	/** Clause (c)'s environment, evaluated once per run. */
+	bool bOpenLoaderLocksFile = false;
+
+	/** The run's class sets, for classifying stale entries from their disk data. */
+	TSet<FTopLevelAssetPath> RunBlueprintClasses;
+	TSet<FTopLevelAssetPath> RunDataAssetClasses;
+
+	/** PR3b: packages waiting for their loaders to be reset. */
+	TArray<TWeakObjectPtr<UPackage>> PendingLoaderResets;
+	FTSTicker::FDelegateHandle LoaderResetTickerHandle;
 
 	// --- Constants ---
 	/**

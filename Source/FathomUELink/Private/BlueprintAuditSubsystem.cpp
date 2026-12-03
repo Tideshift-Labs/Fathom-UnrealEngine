@@ -16,8 +16,14 @@
 #include "Audit/AuditLoadGuard.h"
 #include "Audit/AuditPackageRead.h"
 #include "Audit/AuditWrite.h"
+#include "Audit/ExternalChangeState.h"
 #include "Audit/MaterialAuditor.h"
+#include "Audit/ReauditGate.h"
 #include "Audit/StaleCheckClassifier.h"
+#include "UObject/Linker.h"
+#include "UObject/LinkerLoad.h"
+#include "UObject/UObjectGlobals.h"
+#include "Misc/ScopeExit.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstance.h"
 #include "Materials/MaterialInstanceConstant.h"
@@ -167,11 +173,16 @@ namespace
 				continue;
 			}
 
-			// Stat and hash only. A forced entry also gets the package data, which
-			// decides how to load it; a hash mismatch alone does not need it here.
+			// Stat and hash. A stale or forced entry also gets the package data:
+			// the re-audit gate needs its summary and dependencies, and they
+			// decide how to load it. A fresh entry is never read further, which
+			// keeps the engine's leak in that read (see AuditPackageRead.h) to
+			// changed files. An empty stored hash (no audit) always differs.
+			const FString StoredHash = FAuditFileUtils::ReadStoredAuditHashFromFile(Entry.AuditPath);
 			FAuditPackageReadOptions ReadOptions;
 			ReadOptions.AssetRegistry = AssetRegistry;
 			ReadOptions.PackageName = Entry.Asset.PackageName;
+			ReadOptions.ExpectedHash = StoredHash;
 			ReadOptions.bForce = Entry.bForce;
 			ReadOptions.Cancel = &bCancel.Get();
 			FAuditPackageReadResult Read = AuditPackageRead::ReadPackage(Entry.SourcePath, ReadOptions);
@@ -181,12 +192,11 @@ namespace
 				continue;
 			}
 
-			const FString StoredHash = FAuditFileUtils::ReadStoredAuditHashFromFile(Entry.AuditPath);
 			if (Read.Hash != StoredHash || Entry.bForce)
 			{
 				Entry.CurrentHash = Read.Hash;
-				// A file that changed while it was read still gets its re-audit, as
-				// before: ExpectedHash guards the write. It just carries no disk data.
+				// A file that changed while it was read, or whose package data did
+				// not read, carries no disk data: the gate retries it.
 				if (Read.Status == EAuditPackageReadStatus::Ok)
 				{
 					Entry.Stat = Read.Disk.Stat;
@@ -217,6 +227,13 @@ void UBlueprintAuditSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	}
 
 	WriteState = MakeShared<FAuditWriteState>();
+
+	// Witnesses first: the snapshot and the subscription together see every
+	// package resident from here on.
+	ExternalChange = MakeShared<FExternalChangeState>(FExternalChangeState::GetCoreWitnessClasses());
+	WalkCache = MakeShared<FReauditWalkCache>();
+	ExternalChange->TakeSnapshot();
+	FCoreUObjectDelegates::OnEndLoadPackage.AddUObject(this, &UBlueprintAuditSubsystem::OnEndLoadPackage);
 
 	UPackage::PackageSavedWithContextEvent.AddUObject(this, &UBlueprintAuditSubsystem::OnPackageSaved);
 
@@ -254,8 +271,16 @@ void UBlueprintAuditSubsystem::Deinitialize()
 		*RunCancelFlag = true;
 	}
 
+	if (LoaderResetTickerHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(LoaderResetTickerHandle);
+		LoaderResetTickerHandle.Reset();
+	}
+	PendingLoaderResets.Reset();
+
 	// 2. Remove event delegates (prevents new OnPackageSaved calls)
 	UPackage::PackageSavedWithContextEvent.RemoveAll(this);
+	FCoreUObjectDelegates::OnEndLoadPackage.RemoveAll(this);
 
 	EndProgressNotification();
 
@@ -343,7 +368,32 @@ void UBlueprintAuditSubsystem::OnPackageSaved(const FString& PackageFileName, UP
 		return;
 	}
 
-	if (!FAuditFileUtils::IsAuditablePackage(Package->GetName()))
+	const bool bAuditable = FAuditFileUtils::IsAuditablePackage(Package->GetName());
+	const bool bWitnessed = ExternalChange.IsValid() && ExternalChange->FindWitnessAsset(Package) != nullptr;
+
+	// An async save may still be writing the file. The stats below must be the
+	// saved file's, or the witness is wrong and the write is rejected as
+	// changed. This waits for every pending async write, not just this
+	// package's; editor saves rarely use it.
+	if ((ObjectSaveContext.GetSaveFlags() & SAVE_Async) != 0 && (bAuditable || bWitnessed))
+	{
+		UPackage::WaitForAsyncFileWrites();
+	}
+
+	// The file now holds exactly the resident content, from any root: a saved
+	// dependency is as trustworthy as a saved entry. Before the auditable
+	// filter, since dependencies live anywhere.
+	if (ExternalChange.IsValid())
+	{
+		if (bWitnessed)
+		{
+			ExternalChange->HandleLoadedPathSave(Package, PackageFileName);
+		}
+		// On-save audits it; a deferral would only be stale.
+		ExternalChange->ClearDeferral(Package->GetFName());
+	}
+
+	if (!bAuditable)
 	{
 		return;
 	}
@@ -362,16 +412,16 @@ void UBlueprintAuditSubsystem::OnPackageSaved(const FString& PackageFileName, UP
 	// write. See ProcessSingleStaleEntry.
 	PackagesSavedDuringRun.Add(Package->GetFName());
 
-	// An async save may still be writing the file. The stat below must be the
-	// saved file's, or the write is rejected as changed. This waits for every
-	// pending async write, not just this package's; editor saves rarely use it.
-	if ((ObjectSaveContext.GetSaveFlags() & SAVE_Async) != 0)
-	{
-		UPackage::WaitForAsyncFileWrites();
-	}
-
 	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Dispatching async audit for saved %s"), *Audited->GetPathName());
 	DispatchWrite(MoveTemp(*Task), FString(), FPaths::ConvertRelativePathToFull(PackageFileName));
+}
+
+void UBlueprintAuditSubsystem::OnEndLoadPackage(const FEndLoadPackageContext& Context)
+{
+	if (ExternalChange.IsValid())
+	{
+		ExternalChange->HandleEndLoad(Context.LoadedPackages);
+	}
 }
 
 void UBlueprintAuditSubsystem::OnAssetRemoved(const FAssetData& AssetData)
@@ -489,6 +539,13 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		ResetIdleGateForRun();
 		PackagesSavedDuringRun.Reset();
 
+		// Summaries and registry dependencies cached by one run must not outlive it.
+		if (WalkCache.IsValid())
+		{
+			WalkCache->Reset();
+		}
+		bOpenLoaderLocksFile = AuditIdentity::OpenLoaderLocksFile();
+
 		IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 
 		// Decide, before anything is loaded, which packages are fatal to touch.
@@ -525,6 +582,8 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		StaleReAuditedCount = 0;
 		StaleFailedCount = 0;
 		StaleSkippedCount = 0;
+		StaleDeferredCount = 0;
+		StaleRetryCount = 0;
 		AssetsSinceGC = 0;
 		TickFrameCounter = 0;
 
@@ -600,8 +659,15 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		EndProgressNotification();
 
 		const double Elapsed = FPlatformTime::Seconds() - StaleCheckStartTime;
-		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Stale check complete: %d scanned, %d queued for re-audit, %d skipped, %d failed in %.2fs"),
-			ScannedCount, StaleReAuditedCount, StaleSkippedCount, StaleFailedCount, Elapsed);
+		UE_LOG(LogFathomUELink, Display,
+			TEXT("Fathom: Stale check complete: %d scanned, %d queued for re-audit, %d skipped, %d deferred, %d to retry, %d failed in %.2fs"),
+			ScannedCount, StaleReAuditedCount, StaleSkippedCount, StaleDeferredCount, StaleRetryCount, StaleFailedCount, Elapsed);
+		if (StaleDeferredCount > 0)
+		{
+			UE_LOG(LogFathomUELink, Display,
+				TEXT("Fathom: %d asset(s) are loaded with content that changed on disk or cannot be verified; their audits stay stale until they are reloaded or saved."),
+				StaleDeferredCount);
+		}
 
 		if (!bRunCancelled)
 		{
@@ -750,9 +816,12 @@ void UBlueprintAuditSubsystem::BuildStaleCheckList(IAssetRegistry& AssetRegistry
 {
 	StaleCheckEntries.Reset();
 
-	TSet<FTopLevelAssetPath> BlueprintClasses;
-	TSet<FTopLevelAssetPath> DataAssetClasses;
-	FStaleCheckClassifier::GetClassSets(AssetRegistry, BlueprintClasses, DataAssetClasses);
+	// Kept for the run: Phase 3 classifies each stale entry again from its disk data.
+	RunBlueprintClasses.Reset();
+	RunDataAssetClasses.Reset();
+	FStaleCheckClassifier::GetClassSets(AssetRegistry, RunBlueprintClasses, RunDataAssetClasses);
+	const TSet<FTopLevelAssetPath>& BlueprintClasses = RunBlueprintClasses;
+	const TSet<FTopLevelAssetPath>& DataAssetClasses = RunDataAssetClasses;
 
 	// The candidates are the same per-type queries the list has always used, in
 	// the same order; the classifier makes every decision.
@@ -837,7 +906,10 @@ void UBlueprintAuditSubsystem::FilterUnloadableStaleEntries()
 
 void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& StaleEntry)
 {
-	const FString& PackageName = StaleEntry.PackageName;
+	// A copy: the load swaps in the asset as read from disk.
+	FStaleCheckEntry Entry = StaleEntry;
+	const FString PackageName = Entry.PackageName;
+	const FName PackageFName(*PackageName);
 
 	// Cover the gather passes too, not just the load. A crash anywhere in here
 	// repeats on every editor launch, and the quarantine is what breaks the loop.
@@ -862,40 +934,208 @@ void UBlueprintAuditSubsystem::ProcessSingleStaleEntry(const FStaleCheckEntry& S
 		return;
 	}
 
-	// The one load site for every entry, extensions included: they gather
-	// through TryAuditSavedObject.
+	if (!ensure(ExternalChange.IsValid() && WalkCache.IsValid()))
+	{
+		return;
+	}
+
+	const auto SkipForLoadGuard = [this, &PackageName](FName Blocking)
+	{
+		UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Skipping re-audit of %s, it cannot be safely loaded%s. See Saved/Fathom/skipped.md."),
+			*PackageName, Blocking.IsNone() ? TEXT("") : *FString::Printf(TEXT(" (it hard-references %s)"), *Blocking.ToString()));
+		UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: skipped(load-guard)"), *PackageName);
+		++StaleSkippedCount;
+	};
+
+	// What the file holds now decides what to load: the registry's asset can
+	// be out of date, or under the name the file was saved with.
+	if (Entry.Disk.IsValid() && Entry.Disk->bHasPackageData && Entry.Disk->Summary.bValid)
+	{
+		FStaleCheckEntry DiskEntry;
+		const EDiskPackageVerdict Verdict = FStaleCheckClassifier::ClassifyDiskPackage(Entry.Disk->Assets,
+			/*bSourceExists*/ true, RunBlueprintClasses, RunDataAssetClasses, DiskEntry);
+		if (Verdict != EDiskPackageVerdict::Load)
+		{
+			// Deleting an audit, or giving up on one, is left to a later run that
+			// sees the change through the registry.
+			NoteRetry(PackageFName, FString::Printf(TEXT("its file on disk is %s"),
+				Verdict == EDiskPackageVerdict::Delete ? TEXT("a redirector") :
+				Verdict == EDiskPackageVerdict::NotAudited ? TEXT("not an audited type") : TEXT("of a class not known yet")));
+			return;
+		}
+		Entry.SetAsset(DiskEntry.Asset);
+		Entry.AssetType = DiskEntry.AssetType;
+	}
+
+	// Steps 1-4: the read, the entry's identity if it is resident, and the
+	// dependency walk.
+	FReauditGateInputs GateInputs(*ExternalChange, IAssetRegistry::GetChecked(), *WalkCache);
+	GateInputs.bOpenLoaderLocksFile = bOpenLoaderLocksFile;
+	const FReauditGateResult Gate = ReauditGate::CheckBeforeLoad(Entry, GateInputs);
+	switch (Gate.Outcome)
+	{
+	case EReauditGateOutcome::Retry:
+		NoteRetry(PackageFName, Gate.RetryReason);
+		return;
+	case EReauditGateOutcome::SkippedLoadGuard:
+		SkipForLoadGuard(Gate.SkippedPackage);
+		return;
+	case EReauditGateOutcome::Deferred:
+		// Bug 4: auditing here would stamp the resident content with the new
+		// file's hash. It stays stale until the package is reloaded or saved.
+		ExternalChange->RecordDeferral(PackageFName, Gate.Deferral);
+		++StaleDeferredCount;
+		UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: deferred(%s, %s)"),
+			*PackageName, LexToString(Gate.Deferral.Reason), *Gate.Deferral.BlockingPackage.ToString());
+		return;
+	case EReauditGateOutcome::Proceed:
+		break;
+	}
+
+	// 5. The one load site for every entry, extensions included: they gather
+	// through TryAuditSavedObject. Bracketed by stats, and with the end-loads
+	// it causes captured.
+	const TOptional<FAuditFileStat> PreStat = FAuditFileStat::Read(Entry.SourcePath);
+	if (PreStat != Entry.Stat)
+	{
+		NoteRetry(PackageFName, TEXT("its file changed before the load"));
+		return;
+	}
 	bool bSkipped = false;
-	UObject* const Loaded = FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.Asset, &bSkipped);
+	ExternalChange->BeginCapture();
+	UObject* const Loaded = FAuditLoadGuard::TryLoadAuditableAsset(Entry.Asset, &bSkipped);
+	TArray<TWeakObjectPtr<UPackage>> Captured = ExternalChange->EndCapture();
+	const TOptional<FAuditFileStat> PostStat = FAuditFileStat::Read(Entry.SourcePath);
+
+	// PR3b: whatever happens below, release the files this load opened, after
+	// the gather.
+	ON_SCOPE_EXIT
+	{
+		QueueLoaderReset(MoveTemp(Captured));
+	};
+
 	if (bSkipped)
 	{
-		UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Skipping re-audit of %s, it cannot be safely loaded. See Saved/Fathom/skipped.md."), *PackageName);
-		++StaleSkippedCount;
+		SkipForLoadGuard(NAME_None);
 		return;
 	}
 	if (!Loaded)
 	{
-		++StaleFailedCount;
 		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load %s for re-audit"), *PackageName);
+		NoteRetry(PackageFName, TEXT("its load failed"));
 		return;
 	}
 
-	// The object on-save would pick, which need not be the entry's asset.
+	// A file that moved during its own load leaves memory unverifiable: the
+	// witness the load recorded may describe another revision.
+	UPackage* const LoadedPackage = Loaded->GetPackage();
+	const bool bLoadedNow = Captured.Contains(TWeakObjectPtr<UPackage>(LoadedPackage));
+	const FWitnessLookup LoadedRecord = ExternalChange->FindRecord(LoadedPackage);
+	const bool bWitnessMatchesFile = LoadedRecord.Record != nullptr && LoadedRecord.Record->Stat == *PreStat;
+	if (PostStat != PreStat || (bLoadedNow && !bWitnessMatchesFile))
+	{
+		if (bLoadedNow)
+		{
+			ExternalChange->MarkRelinked(LoadedPackage);
+		}
+		NoteRetry(PackageFName, TEXT("its file changed during the load"));
+		return;
+	}
+
+	// 6. End-loads fire inside the load's flush, so a dependency the load
+	// relinked or that changed meanwhile is visible now.
+	FString RevalidateReason;
+	if (!ReauditGate::RevalidateAfterLoad(Gate, *ExternalChange, RevalidateReason))
+	{
+		NoteRetry(PackageFName, RevalidateReason);
+		return;
+	}
+
+	// 7. The object on-save would pick, which need not be the entry's asset.
 	UObject* Audited = nullptr;
-	TOptional<FAuditWriteTask> Task = MakeWriteTaskForPackage(Loaded->GetPackage(), Audited);
+	TOptional<FAuditWriteTask> Task = MakeWriteTaskForPackage(LoadedPackage, Audited);
 	if (!Task.IsSet())
 	{
 		++StaleFailedCount;
 		UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: No auditor for stale asset %s (type %d)"),
-			*StaleEntry.Asset.GetObjectPathString(), static_cast<int32>(StaleEntry.AssetType));
+			*Entry.Asset.GetObjectPathString(), static_cast<int32>(Entry.AssetType));
 		return;
 	}
 	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Re-auditing %s"), *Audited->GetPathName());
 
-	// The audit is only valid for the file Phase 2 found stale. If the file has
-	// changed since, the serializer's Hash: line no longer matches and the write
-	// is dropped; the next launch picks the asset up again.
-	DispatchWrite(MoveTemp(*Task), StaleEntry.CurrentHash, FString());
+	// The audit is only valid for the file Phase 2 hashed. If the file has
+	// changed since, its stat or the serializer's Hash: line no longer matches
+	// and the write is dropped; a later run picks the asset up again.
+	DispatchWrite(MoveTemp(*Task), Entry.CurrentHash, Entry.SourcePath, PreStat);
 	++StaleReAuditedCount;
+	ExternalChange->ClearRetries(PackageFName);
+	ExternalChange->ClearDeferral(PackageFName);
+	UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: audited"), *PackageName);
+}
+
+void UBlueprintAuditSubsystem::NoteRetry(FName Package, const FString& Reason)
+{
+	const int32 Count = ExternalChange.IsValid() ? ExternalChange->NoteRetry(Package) : 1;
+	++StaleRetryCount;
+	UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Re-audit of %s left for a later run: %s"), *Package.ToString(), *Reason);
+	UE_LOG(LogFathomUELink, Verbose, TEXT("[reaudit] %s: retry(%d)"), *Package.ToString(), Count);
+}
+
+void UBlueprintAuditSubsystem::QueueLoaderReset(TArray<TWeakObjectPtr<UPackage>>&& Packages)
+{
+	if (Packages.IsEmpty())
+	{
+		return;
+	}
+	PendingLoaderResets.Append(MoveTemp(Packages));
+	if (TryResetPendingLoaders() || LoaderResetTickerHandle.IsValid())
+	{
+		return;
+	}
+	LoaderResetTickerHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this, [this](float)
+	{
+		if (!TryResetPendingLoaders())
+		{
+			return true;
+		}
+		LoaderResetTickerHandle.Reset();
+		return false;
+	}));
+}
+
+bool UBlueprintAuditSubsystem::TryResetPendingLoaders()
+{
+	if (PendingLoaderResets.IsEmpty())
+	{
+		return true;
+	}
+	// ResetLoaders flushes async loading for the linkers it detaches
+	// (Linker.cpp); waiting a tick is cheaper than a flush on the game thread.
+	if (IsAsyncLoading())
+	{
+		return false;
+	}
+
+	// The allowlist: ResetLoaders loads all bulk data before detaching, so only
+	// witnessed types, which carry none worth mentioning, are released. Checked
+	// now, not at capture, since a package can be unloaded or reset meanwhile.
+	TArray<UObject*> ToReset;
+	for (const TWeakObjectPtr<UPackage>& Weak : PendingLoaderResets)
+	{
+		UPackage* const Package = Weak.Get();
+		if (Package != nullptr && ExternalChange.IsValid() && ExternalChange->QualifiesForLoaderReset(Package))
+		{
+			ToReset.AddUnique(Package);
+		}
+	}
+	PendingLoaderResets.Reset();
+
+	if (!ToReset.IsEmpty())
+	{
+		ResetLoaders(ToReset);
+		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Released the file handles of %d package(s) the re-audit loaded"), ToReset.Num());
+	}
+	return true;
 }
 
 bool UBlueprintAuditSubsystem::ShouldYieldToAssetCompilation()
@@ -1027,7 +1267,8 @@ void UBlueprintAuditSubsystem::CancelStaleCheck()
 	StaleCheckPhase = EStaleCheckPhase::Done;
 }
 
-void UBlueprintAuditSubsystem::DispatchWrite(FAuditWriteTask&& Task, const FString& ExpectedHash, const FString& StatSourcePath)
+void UBlueprintAuditSubsystem::DispatchWrite(FAuditWriteTask&& Task, const FString& ExpectedHash, const FString& StatSourcePath,
+	const TOptional<FAuditFileStat>& ExpectedStat)
 {
 	if (!Task.Serialize || !WriteState.IsValid())
 	{
@@ -1046,7 +1287,7 @@ void UBlueprintAuditSubsystem::DispatchWrite(FAuditWriteTask&& Task, const FStri
 	if (!StatSourcePath.IsEmpty())
 	{
 		Context.SourcePath = StatSourcePath;
-		Context.Stat = FAuditFileStat::Read(StatSourcePath);
+		Context.Stat = ExpectedStat.IsSet() ? ExpectedStat : FAuditFileStat::Read(StatSourcePath);
 		if (!Context.Stat.IsSet())
 		{
 			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Could not stat %s, writing its audit unverified"), *StatSourcePath);
