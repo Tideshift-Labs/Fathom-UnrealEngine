@@ -159,12 +159,14 @@ namespace
 			return EReplaceResult::Busy;
 		}
 		// Access denied is also what an open handle without share-delete gives,
-		// but a read-only destination will never succeed, so do not wait on it.
+		// but a read-only destination, or a directory, will never succeed, so
+		// do not wait on it.
 		if (Error == ERROR_ACCESS_DENIED)
 		{
 			const DWORD Attributes = ::GetFileAttributesW(*ToWin32Path(Dest));
-			const bool bReadOnly = Attributes != INVALID_FILE_ATTRIBUTES && (Attributes & FILE_ATTRIBUTE_READONLY) != 0;
-			return bReadOnly ? EReplaceResult::Failed : EReplaceResult::Busy;
+			const bool bNever = Attributes != INVALID_FILE_ATTRIBUTES
+				&& (Attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY)) != 0;
+			return bNever ? EReplaceResult::Failed : EReplaceResult::Busy;
 		}
 		return EReplaceResult::Failed;
 #else

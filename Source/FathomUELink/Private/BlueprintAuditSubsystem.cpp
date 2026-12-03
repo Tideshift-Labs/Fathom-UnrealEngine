@@ -53,6 +53,13 @@
 
 namespace
 {
+	// IsInsideModalOrSlowTask's once-per-block log (game thread). A wait
+	// that long is worth one line, since loads and the reload hold until it
+	// ends. Reset by ResetModalBlockClock; suppressed during Fathom's own reload.
+	double GModalBlockedSince = 0.0;
+	bool bGModalBlockLogged = false;
+	bool bGModalBlockLogSuppressed = false;
+
 	TAutoConsoleVariable<float> CVarDebugMaxIdleWaitSeconds(
 		TEXT("Fathom.Audit.Debug.MaxIdleWaitSeconds"),
 		0.0f,
@@ -681,6 +688,7 @@ bool UBlueprintAuditSubsystem::OnChangeTick(float DeltaTime)
 		bReloadDismissRequested = false;
 		// Dismiss after a Reload click still waiting (PIE, a modal) cancels it.
 		bReloadRequested = false;
+		ResetModalBlockClock();
 		if (ShownReloadOffer.IsValid())
 		{
 			DismissedReloadPackages = TSet<FName>(ShownReloadOffer->Packages);
@@ -776,6 +784,7 @@ bool UBlueprintAuditSubsystem::TryProcessReloadRequest()
 	if (!ExternalChange.IsValid() || !ChangeQueue.IsValid())
 	{
 		bReloadRequested = false;
+		ResetModalBlockClock();
 		return false;
 	}
 	// ReloadPackages loads and collects garbage: the load gate's conditions.
@@ -786,6 +795,7 @@ bool UBlueprintAuditSubsystem::TryProcessReloadRequest()
 		return false;
 	}
 	bReloadRequested = false;
+	ResetModalBlockClock();
 
 	// Decided again now, with every candidate read: the offer may have
 	// changed since it was shown, and a package dirtied since is never reloaded.
@@ -811,14 +821,17 @@ bool UBlueprintAuditSubsystem::TryProcessReloadRequest()
 	// Its loads join PR3b's reset set, like a run's.
 	ExternalChange->BeginCapture();
 	bReloadInProgress = true;
+	bGModalBlockLogSuppressed = true;
 	FText ReloadError;
 	UPackageTools::ReloadPackages(ToReload, ReloadError, EReloadPackagesInteractionMode::Interactive);
 	bReloadInProgress = false;
+	bGModalBlockLogSuppressed = false;
 	const FLoadCapture Capture = ExternalChange->EndCapture();
 	// Replaced packages: never touched again.
 	ToReload.Reset();
 	// A click while the reload's progress dialog pumped Slate asked for this same reload.
 	bReloadRequested = false;
+	ResetModalBlockClock();
 
 	PendingLoaderResets.Append(Capture.Packages);
 	ReleaseRunLoaders();
@@ -1737,6 +1750,7 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		StaleCheckEntries.Empty();
 		StaleEntries.Empty();
 		StaleCheckPhase = EStaleCheckPhase::Idle;
+		ResetModalBlockClock();
 		StaleCheckTickerHandle.Reset();
 		return false; // unregister ticker
 	}
@@ -1752,6 +1766,12 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 bool UBlueprintAuditSubsystem::IsPlayInEditorActive()
 {
 	return GEditor != nullptr && GEditor->PlayWorld != nullptr;
+}
+
+void UBlueprintAuditSubsystem::ResetModalBlockClock()
+{
+	GModalBlockedSince = 0.0;
+	bGModalBlockLogged = false;
 }
 
 bool UBlueprintAuditSubsystem::IsInsideModalOrSlowTask(FString* OutReason)
@@ -1774,26 +1794,22 @@ bool UBlueprintAuditSubsystem::IsInsideModalOrSlowTask(FString* OutReason)
 			: FString(TEXT("a slow task is running"));
 	}
 
-	// Game thread only. A wait this long is worth one line, since loads and
-	// the reload hold until it ends.
-	static double BlockedSince = 0.0;
-	static bool bLoggedLongBlock = false;
 	if (Reason.IsEmpty())
 	{
-		BlockedSince = 0.0;
-		bLoggedLongBlock = false;
+		GModalBlockedSince = 0.0;
+		bGModalBlockLogged = false;
 		return false;
 	}
 	const double Now = FPlatformTime::Seconds();
-	if (BlockedSince == 0.0)
+	if (GModalBlockedSince == 0.0)
 	{
-		BlockedSince = Now;
+		GModalBlockedSince = Now;
 	}
-	else if (!bLoggedLongBlock && Now - BlockedSince >= ModalOrSlowTaskLogSeconds)
+	else if (!bGModalBlockLogged && !bGModalBlockLogSuppressed && Now - GModalBlockedSince >= ModalOrSlowTaskLogSeconds)
 	{
-		bLoggedLongBlock = true;
+		bGModalBlockLogged = true;
 		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Audit loads and reloads have waited %.0f s: %s. They resume once it closes."),
-			Now - BlockedSince, *Reason);
+			Now - GModalBlockedSince, *Reason);
 	}
 	if (OutReason != nullptr)
 	{
@@ -1851,10 +1867,20 @@ bool UBlueprintAuditSubsystem::WaitForEditorIdle()
 	// Never bypassed: PIE always ends, and so does a modal or slow task, from
 	// whose nested tick a load is exactly what the gate exists to prevent.
 	// The bypass covers only async loading, editor package loads and GC.
-	if (IsPlayInEditorActive() || IsInsideModalOrSlowTask())
+	FString BlockReason;
+	if (IsPlayInEditorActive())
+	{
+		BlockReason = TEXT("a PIE session is running");
+	}
+	if (!BlockReason.IsEmpty() || IsInsideModalOrSlowTask(&BlockReason))
 	{
 		EditorIdleSince = 0.0;
 		IdleWaitStartTime = Now;
+		if (Now - LastIdleLogTime >= IdleLogIntervalSeconds)
+		{
+			LastIdleLogTime = Now;
+			UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Deferring audit loads, %s."), *BlockReason);
+		}
 		return false;
 	}
 
@@ -2488,6 +2514,7 @@ void UBlueprintAuditSubsystem::CancelStaleCheck()
 	bReauditRequested = false;
 	// An owed sweep goes too; the next full run owes it again.
 	bSweepOwed = false;
+	ResetModalBlockClock();
 
 	const bool bRunActive = StaleCheckTickerHandle.IsValid()
 		&& StaleCheckPhase != EStaleCheckPhase::Idle && StaleCheckPhase != EStaleCheckPhase::Done;

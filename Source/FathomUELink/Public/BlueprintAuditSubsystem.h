@@ -385,15 +385,24 @@ private:
 	 * Normal ticks never see either: only a nested core-ticker tick, which
 	 * some engine modals and long operations pump, does. Part of
 	 * IsSafeToLoadAssetsNow; OutReason, when given, is set if this returns true.
+	 * Once a block has lasted ModalOrSlowTaskLogSeconds, logs one Display line
+	 * naming the top slow task's DefaultMessage or the open modal, not again
+	 * until the block clears or ResetModalBlockClock; never during Fathom's own reload.
 	 */
 	static bool IsInsideModalOrSlowTask(FString* OutReason = nullptr);
+
+	/** Restart IsInsideModalOrSlowTask's block clock: a run ended or was cancelled, or a reload request was cleared. */
+	static void ResetModalBlockClock();
 
 	/**
 	 * Ticker-driven gate in front of every load phase. Returns true only once
 	 * IsSafeToLoadAssetsNow has held continuously for IdleSettleSeconds, so we do
 	 * not start loading in a brief gap between two of the engine's own loads.
-	 * Gives up after GetMaxIdleWaitSeconds of one continuous wait and proceeds
-	 * anyway; that bypass then holds until the next run.
+	 * PIE, modals and slow tasks are checked first: they reset the give-up
+	 * budget and are never bypassed. Otherwise (async loading, an editor
+	 * package load, GC) it gives up after GetMaxIdleWaitSeconds of one
+	 * continuous wait and proceeds anyway; that bypass then holds until the
+	 * next run.
 	 */
 	bool WaitForEditorIdle();
 

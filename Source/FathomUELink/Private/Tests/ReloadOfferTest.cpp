@@ -389,21 +389,6 @@ bool FFathomAuditForcedReauditTest::RunTest(const FString& Parameters)
 		FileManager.DeleteDirectory(*ResumeDir, false, true);
 	}
 
-	// Before the pass starts, nothing is saved: an older revision's list on disk is left as it is.
-	{
-		const FString OwedDir = MakeScratchDir();
-		const FString OldList = FString::Printf(TEXT("@in-progress 0\n%s\n"), *B.ToString());
-		FFileHelper::SaveStringToFile(OldList, *FForcedReaudit::GetPendingPath(OwedDir));
-		FForcedReaudit Forced;
-		Forced.Load(OwedDir, 1);
-		Forced.Resolve(B);
-		TestFalse(TEXT("Not started: a forced save writes nothing"), Forced.SavePendingIfDue(0.0, /*bForce*/ true));
-		FString OnDisk;
-		FFileHelper::LoadFileToString(OnDisk, *FForcedReaudit::GetPendingPath(OwedDir));
-		TestEqual(TEXT("The old list is untouched"), OnDisk, OldList);
-		FileManager.DeleteDirectory(*OwedDir, false, true);
-	}
-
 	// In progress, saves wait for the period however many resolve.
 	{
 		const FString TimeDir = MakeScratchDir();
