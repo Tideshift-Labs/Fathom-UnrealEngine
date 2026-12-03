@@ -385,7 +385,10 @@ void UBlueprintAuditSubsystem::OnPackageSaved(const FString& PackageFileName, UP
 	// when the old audit goes: the delete rule's redirector case.
 	if (const UObject* Primary = Package->FindAssetInPackage(); Primary != nullptr && Primary->IsA<UObjectRedirector>())
 	{
-		DeleteAuditForPackage(Package->GetFName(), TEXT("saved as a redirector"));
+		if (FExternalChangeQueue::ShouldDeleteAudit(/*bSourceExists*/ true, EDiskPackageVerdict::Delete))
+		{
+			DeleteAuditForPackage(Package->GetFName(), TEXT("saved as a redirector"));
+		}
 		return;
 	}
 
@@ -454,9 +457,13 @@ void UBlueprintAuditSubsystem::OnRegistryAssetsChanged(TConstArrayView<FAssetDat
 		Seen.Add(Package);
 
 		// The load guard on a changed Blueprint, from any root: a broken one
-		// taints the audited assets that hard-reference it. The event's data is
-		// the gatherer's fresh read of the file, so no package read (which leaks
-		// in the engine) is needed. Taints are never removed in-session.
+		// taints the audited assets that hard-reference it, with no package
+		// read (those leak in the engine). For a file the gatherer read, the
+		// event's data is that read. For a resident package, and for
+		// AssetCreated, it is the in-memory overlay instead, so a resident
+		// Blueprint outside the audited roots synced to a version with no
+		// generated class is not seeded; an audited one is, from the batch's
+		// disk read. Taints are never removed in-session.
 		FAuditLoadGuard::AddBrokenBlueprintSeed(AssetRegistry, Asset);
 		if (Queued.Contains(Package))
 		{
@@ -619,6 +626,7 @@ bool UBlueprintAuditSubsystem::OnChangeTick(float DeltaTime)
 	}
 
 	TryRunOwedSweep();
+	WriteSkipReportIfChanged();
 	return true;
 }
 
@@ -628,12 +636,28 @@ void UBlueprintAuditSubsystem::TryRunOwedSweep()
 	{
 		return;
 	}
-	if (ChangeQueue.IsValid() && !ChangeQueue->CanSweepNow(FPlatformTime::Seconds(), IsRegistryGathering()))
+	const double Now = FPlatformTime::Seconds();
+	if (ChangeQueue.IsValid() && !ChangeQueue->CanRunOwedSweep(Now, SweepOwedSince, IsRegistryGathering()))
 	{
 		return;
 	}
+	UE_CLOG(ChangeQueue.IsValid() && !ChangeQueue->CanSweepNow(Now, IsRegistryGathering()), LogFathomUELink, Log,
+		TEXT("Fathom: Running the orphan sweep after %.0f s without a quiet asset registry"), Now - SweepOwedSince);
 	bSweepOwed = false;
 	SweepOrphanedAuditFiles();
+}
+
+void UBlueprintAuditSubsystem::WriteSkipReportIfChanged()
+{
+	// Seeds from the registry handler land between runs; without this they
+	// reach skipped.md only at the next run's Done.
+	const uint32 SkipSetVersion = FAuditLoadGuard::GetSkipSetVersion();
+	if (bSkipReportWritten && SkipSetVersion != WrittenSkipSetVersion)
+	{
+		FAuditLoadGuard::WriteSkipReport();
+		FAuditFileUtils::WriteAuditManifest();
+		WrittenSkipSetVersion = SkipSetVersion;
+	}
 }
 
 bool UBlueprintAuditSubsystem::IsRegistryGathering()
@@ -742,7 +766,7 @@ bool UBlueprintAuditSubsystem::StartRun(EStaleCheckRunKind Kind)
 	StaleDeferredCount = 0;
 	StaleRetryCount = 0;
 	StaleDeletedCount = 0;
-	IncrementalSweepWorthyCount = 0;
+	RunSweepWorthyPackages.Reset();
 	RunDeferredPackages.Reset();
 	RunRetriedPackages.Reset();
 	BenignRelinksAtRunStart = ExternalChange.IsValid() ? ExternalChange->GetNumBenignRelinks() : 0;
@@ -1007,11 +1031,16 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 		// A cancelled run's list was partial, so it owes no sweep. A small
 		// incremental batch is not worth a walk of every audit. The sweep
 		// itself waits for a quiet registry: see TryRunOwedSweep.
-		if (!bRunCancelled && (bFullRun || IncrementalSweepWorthyCount >= IncrementalSweepThreshold))
+		if (!bRunCancelled && (bFullRun || RunSweepWorthyPackages.Num() >= IncrementalSweepThreshold))
 		{
+			if (!bSweepOwed)
+			{
+				SweepOwedSince = FPlatformTime::Seconds();
+			}
 			bSweepOwed = true;
 			TryRunOwedSweep();
-			UE_CLOG(bSweepOwed, LogFathomUELink, Verbose, TEXT("Fathom: Orphan sweep postponed until the asset registry is quiet"));
+			UE_CLOG(bSweepOwed, LogFathomUELink, Log, TEXT("Fathom: Orphan sweep postponed until the asset registry is quiet (at most %.0f s)"),
+				FExternalChangeQueue::SweepOwedCapSeconds);
 		}
 		if (!bRunCancelled && bFullRun)
 		{
@@ -1030,6 +1059,7 @@ bool UBlueprintAuditSubsystem::OnStaleCheckTick(float DeltaTime)
 			FAuditLoadGuard::WriteSkipReport();
 			FAuditFileUtils::WriteAuditManifest();
 			WrittenSkipSetVersion = SkipSetVersion;
+			bSkipReportWritten = true;
 		}
 
 		// Clean up state
@@ -1484,7 +1514,7 @@ void UBlueprintAuditSubsystem::BuildIncrementalList(IAssetRegistry& AssetRegistr
 	const FExternalChangeBatch Batch = ChangeQueue->TakeBatch();
 	FIncrementalPlan Plan = StaleCheckWorker::PlanIncrementalBatch(Batch,
 		[](const FString& PackageName) { return FAuditFileUtils::IsAuditablePackage(PackageName); });
-	IncrementalSweepWorthyCount = Batch.Removed.Num() + Plan.SourceAbsent.Num() + Plan.NumWithoutAudit;
+	RunSweepWorthyPackages = MoveTemp(Plan.SweepWorthy);
 
 	for (const FName Package : Plan.SourceAbsent)
 	{
@@ -1502,7 +1532,7 @@ void UBlueprintAuditSubsystem::BuildIncrementalList(IAssetRegistry& AssetRegistr
 
 void UBlueprintAuditSubsystem::HandleHashSideResults(IAssetRegistry& AssetRegistry, const FStaleHashResult& Result)
 {
-	IncrementalSweepWorthyCount += Result.MissingPackages.Num();
+	RunSweepWorthyPackages.Append(Result.MissingPackages);
 	for (const FName Package : Result.MissingPackages)
 	{
 		DeleteAuditIfSourceAbsent(Package);
@@ -1708,6 +1738,8 @@ void UBlueprintAuditSubsystem::CancelStaleCheck()
 	const int32 DroppedChanges = ChangeQueue.IsValid() ? ChangeQueue->ClearChangedKeepRemovals() : 0;
 	const bool bDroppedReaudit = bReauditRequested;
 	bReauditRequested = false;
+	// An owed sweep goes too; the next full run owes it again.
+	bSweepOwed = false;
 
 	const bool bRunActive = StaleCheckTickerHandle.IsValid()
 		&& StaleCheckPhase != EStaleCheckPhase::Idle && StaleCheckPhase != EStaleCheckPhase::Done;
@@ -1851,6 +1883,7 @@ void UBlueprintAuditSubsystem::SweepOrphanedAuditFilesInDir(const FString& BaseD
 	IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 
 	int32 SweptCount = 0;
+	int32 RequeuedCount = 0;
 	for (const FString& AuditFile : AuditFiles)
 	{
 		FString RelPath = AuditFile;
@@ -1880,25 +1913,35 @@ void UBlueprintAuditSubsystem::SweepOrphanedAuditFilesInDir(const FString& BaseD
 
 		// Audit policy may have changed since this file was written (e.g. external
 		// actors/objects are no longer auditable): that drops it whether or not
-		// the asset exists. Otherwise no registry assets, or no source file: the
-		// registry can miss a removal (the old side of a folder move), so the
-		// file decides too. A package with a change pending is the next batch's.
+		// the asset exists. Otherwise the source file decides: the registry can
+		// miss a removal (the old side of a folder move), and can lag a file
+		// that exists, which a batch then checks. A package pending or parked
+		// is the queue's.
 		const FName PackageFName(*PackageName);
 		const bool bAuditable = FAuditFileUtils::IsAuditablePackage(PackageName);
-		const bool bPending = ChangeQueue.IsValid()
-			&& (ChangeQueue->IsChangePending(PackageFName) || ChangeQueue->IsRemovalPending(PackageFName));
+		const bool bHeld = ChangeQueue.IsValid() && ChangeQueue->IsHeldFromSweep(PackageFName);
 		bool bRegistryHasAssets = false;
-		if (bAuditable && !bPending)
+		if (bAuditable && !bHeld)
 		{
 			TArray<FAssetData> Assets;
 			AssetRegistry.GetAssetsByPackageName(PackageFName, Assets, true);
 			bRegistryHasAssets = !Assets.IsEmpty();
 		}
-		if (FExternalChangeQueue::ShouldSweepAudit(bAuditable, bPending, bRegistryHasAssets,
+		switch (FExternalChangeQueue::DecideSweep(bAuditable, bHeld, bRegistryHasAssets,
 			[&PackageName]() { return StaleCheckWorker::SourceExists(PackageName); }))
 		{
+		case ESweepAction::Keep:
+			break;
+		case ESweepAction::Delete:
 			FBlueprintAuditor::DeleteAuditFile(AuditFile);
 			++SweptCount;
+			break;
+		case ESweepAction::Requeue:
+			if (ChangeQueue.IsValid() && ChangeQueue->OnPackageChanged(PackageFName, FPlatformTime::Seconds()))
+			{
+				++RequeuedCount;
+			}
+			break;
 		}
 	}
 
@@ -1906,6 +1949,8 @@ void UBlueprintAuditSubsystem::SweepOrphanedAuditFilesInDir(const FString& BaseD
 	{
 		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Swept %d orphaned audit file(s) from %s"), SweptCount, *BaseDir);
 	}
+	UE_CLOG(RequeuedCount > 0, LogFathomUELink, Log,
+		TEXT("Fathom: %d audited package(s) exist on disk but not in the asset registry yet; queued for a re-check"), RequeuedCount);
 }
 
 void UBlueprintAuditSubsystem::SweepOrphanedAuditFiles()

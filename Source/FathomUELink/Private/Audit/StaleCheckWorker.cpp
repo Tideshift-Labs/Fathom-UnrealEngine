@@ -125,6 +125,7 @@ FIncrementalPlan StaleCheckWorker::PlanIncrementalBatch(const FExternalChangeBat
 	IFileManager& FileManager = IFileManager::Get();
 
 	TSet<FName> Seen;
+	const TSet<FName> Removed(Batch.Removed);
 	const auto PlanOne = [&](FName Package)
 	{
 		bool bAlreadySeen = false;
@@ -138,9 +139,14 @@ FIncrementalPlan StaleCheckWorker::PlanIncrementalBatch(const FExternalChangeBat
 		const FString MapPath = PackageFileWithExtension(PackageName, FPackageName::GetMapPackageExtension());
 		const bool bAsset = !AssetPath.IsEmpty() && FileManager.FileExists(*AssetPath);
 		const bool bMap = !bAsset && !MapPath.IsEmpty() && FileManager.FileExists(*MapPath);
+		if (Removed.Contains(Package))
+		{
+			Plan.SweepWorthy.Add(Package);
+		}
 		if (!bAsset && !bMap)
 		{
 			Plan.SourceAbsent.Add(Package);
+			Plan.SweepWorthy.Add(Package);
 			return;
 		}
 		if (!IsAuditable(PackageName))
@@ -156,6 +162,7 @@ FIncrementalPlan StaleCheckWorker::PlanIncrementalBatch(const FExternalChangeBat
 		if (!FileManager.FileExists(*Entry.AuditPath))
 		{
 			++Plan.NumWithoutAudit;
+			Plan.SweepWorthy.Add(Package);
 		}
 		Plan.Entries.Add(MoveTemp(Entry));
 	};

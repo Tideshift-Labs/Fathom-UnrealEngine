@@ -323,20 +323,24 @@ private:
 	void SweepOrphanedAuditFiles();
 
 	/**
-	 * Run an owed sweep if FExternalChangeQueue::CanSweepNow holds; otherwise
-	 * leave it owed for a later idle tick.
+	 * Run an owed sweep if FExternalChangeQueue::CanRunOwedSweep holds;
+	 * otherwise leave it owed for a later idle tick.
 	 */
 	void TryRunOwedSweep();
+
+	/** Rewrite the skip report and manifest if the skip set moved since the last write, for seeds added outside a run. */
+	void WriteSkipReportIfChanged();
 
 	/** The registry is scanning: IsGathering on 5.6+ (additional mounts included), IsLoadingAssets on 5.5. */
 	static bool IsRegistryGathering();
 
 	/**
 	 * Walk a single audit directory and delete files whose package is no
-	 * longer auditable, has no registry assets, or has no source file on
-	 * disk, skipping packages with a change pending
-	 * (FExternalChangeQueue::ShouldSweepAudit). The source check catches what
-	 * the registry missed, such as the old side of a folder move.
+	 * longer auditable or has no source file on disk; a file that exists with
+	 * no registry assets is requeued for a batch instead. Packages pending or
+	 * parked are skipped (FExternalChangeQueue::DecideSweep). The source
+	 * check catches what the registry missed, such as the old side of a
+	 * folder move.
 	 */
 	void SweepOrphanedAuditFilesInDir(const FString& BaseDir);
 
@@ -394,15 +398,21 @@ private:
 	int32 StaleDeletedCount = 0;
 
 	/**
-	 * An incremental run's packages that can leave orphans: removals, absent
-	 * or missing sources, and new files with no audit (the new side of a
-	 * folder move). Enough of them owe a sweep; a Save All of changed assets
-	 * does not.
+	 * An incremental run's packages that can leave orphans, once each:
+	 * removals, absent or missing sources, and new files with no audit (the
+	 * new side of a folder move). Enough of them owe a sweep; a Save All of
+	 * changed assets does not.
 	 */
-	int32 IncrementalSweepWorthyCount = 0;
+	TSet<FName> RunSweepWorthyPackages;
 
 	/** A run's Done asked for the orphan sweep; it runs once the registry is quiet. See TryRunOwedSweep. */
 	bool bSweepOwed = false;
+
+	/** When the sweep became owed, for FExternalChangeQueue::SweepOwedCapSeconds. */
+	double SweepOwedSince = 0.0;
+
+	/** The skip report and manifest were written once, so the load guard is initialized and idle rewrites are safe. */
+	bool bSkipReportWritten = false;
 
 	/** The run's deferred and retried packages, for the summary. */
 	TArray<FName> RunDeferredPackages;

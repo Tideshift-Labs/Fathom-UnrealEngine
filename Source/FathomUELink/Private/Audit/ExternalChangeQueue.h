@@ -18,6 +18,15 @@ enum class ERemovedAuditAction : uint8
 };
 
 /** The packages one incremental run takes from the queue. */
+/** What the orphan sweep does with one audit file. */
+enum class ESweepAction : uint8
+{
+	Keep,
+	Delete,
+	/** The file exists but the registry has no assets for it: the next batch's delete rule decides. */
+	Requeue,
+};
+
 struct FExternalChangeBatch
 {
 	/** Added, updated on disk, retried or requeued: hashed, and re-audited if changed. */
@@ -157,29 +166,45 @@ public:
 	/** Seconds since the last registry event, or a large value if none. */
 	double SecondsSinceEvent(double Now) const;
 
+	/** Seconds an owed sweep waits for CanSweepNow before it runs anyway. */
+	static constexpr double SweepOwedCapSeconds = 600.0;
+
 	/**
-	 * The delete rule, which every in-session delete goes through: an audit is
+	 * The delete rule for an audit whose package still exists in some form:
 	 * deleted only when its source is absent or the package on disk is now a
 	 * redirector (Delete). NotAudited never deletes, and neither does an
 	 * unknown class (Retry). Verdict is unset when the file was not classified.
+	 * The batch, the hash's missing sources, a save as a redirector and the
+	 * sweep's source check go through it. Two deletes do not: a removal with
+	 * watching off (the registry's word, as before PR5) and the sweep's drop
+	 * of a package that is no longer auditable (policy, not existence).
 	 */
 	static bool ShouldDeleteAudit(bool bSourceExists, TOptional<EDiskPackageVerdict> Verdict = {});
 
 	/**
-	 * The orphan sweep's rule for one audit file: never while its package has
-	 * a change or removal pending; otherwise when the package is no longer
-	 * auditable, the registry has no assets for it, or its source is gone
-	 * (SourceExists is called only if the rest leaves it open).
+	 * The orphan sweep's rule for one audit file. Kept while its package is
+	 * pending or parked. Deleted when the package is no longer auditable or
+	 * its source is absent. When the file exists but the registry has no
+	 * assets for it, requeued rather than deleted: the registry can lag the
+	 * disk in ways no API reports (the directory watcher's own gather, or a
+	 * locked or partial file that broadcasts nothing), so the batch decides.
+	 * SourceExists is called only for an auditable package that is not held.
 	 */
-	static bool ShouldSweepAudit(bool bAuditable, bool bPending, bool bRegistryHasAssets, TFunctionRef<bool()> SourceExists);
+	static ESweepAction DecideSweep(bool bAuditable, bool bHeld, bool bRegistryHasAssets, TFunctionRef<bool()> SourceExists);
+
+	/** Held from the sweep: a change or removal pending, or parked. */
+	bool IsHeldFromSweep(FName Package) const;
 
 	/**
 	 * May the orphan sweep run now: nothing pending, the registry quiet for a
-	 * gap, and not gathering. Mid-sync, a package can be Removed while its new
-	 * file is still in the gatherer, and "no registry assets" would delete a
-	 * valid audit.
+	 * gap, and not gathering. Only a courtesy to a sync in progress: the
+	 * sweep is safe without it, since DecideSweep never deletes a file that
+	 * exists for want of registry assets.
 	 */
 	bool CanSweepNow(double Now, bool bRegistryGathering) const;
+
+	/** CanSweepNow, or the sweep has been owed since OwedSince for SweepOwedCapSeconds, so a busy editor cannot starve it. */
+	bool CanRunOwedSweep(double Now, double OwedSince, bool bRegistryGathering) const;
 
 private:
 	void AddPending(TSet<FName>& Set, FName Package, double Now);

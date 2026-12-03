@@ -190,18 +190,36 @@ bool FExternalChangeQueue::ShouldDeleteAudit(bool bSourceExists, TOptional<EDisk
 	return !bSourceExists || (Verdict.IsSet() && *Verdict == EDiskPackageVerdict::Delete);
 }
 
-bool FExternalChangeQueue::ShouldSweepAudit(bool bAuditable, bool bPending, bool bRegistryHasAssets, TFunctionRef<bool()> SourceExists)
+ESweepAction FExternalChangeQueue::DecideSweep(bool bAuditable, bool bHeld, bool bRegistryHasAssets, TFunctionRef<bool()> SourceExists)
 {
-	if (bPending)
+	if (bHeld)
 	{
-		return false;
+		return ESweepAction::Keep;
 	}
-	return !bAuditable || !bRegistryHasAssets || !SourceExists();
+	if (!bAuditable)
+	{
+		return ESweepAction::Delete;
+	}
+	if (ShouldDeleteAudit(SourceExists()))
+	{
+		return ESweepAction::Delete;
+	}
+	return bRegistryHasAssets ? ESweepAction::Keep : ESweepAction::Requeue;
+}
+
+bool FExternalChangeQueue::IsHeldFromSweep(FName Package) const
+{
+	return IsChangePending(Package) || IsRemovalPending(Package) || IsParked(Package);
 }
 
 bool FExternalChangeQueue::CanSweepNow(double Now, bool bRegistryGathering) const
 {
 	return !bRegistryGathering && !HasPending() && SecondsSinceEvent(Now) >= QuietGapSeconds;
+}
+
+bool FExternalChangeQueue::CanRunOwedSweep(double Now, double OwedSince, bool bRegistryGathering) const
+{
+	return CanSweepNow(Now, bRegistryGathering) || Now - OwedSince >= SweepOwedCapSeconds;
 }
 
 void FExternalChangeQueue::AddPending(TSet<FName>& Set, FName Package, double Now)

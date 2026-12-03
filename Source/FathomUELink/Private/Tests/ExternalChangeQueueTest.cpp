@@ -11,6 +11,7 @@
 #include "Audit/StaleCheckWorker.h"
 #include "BlueprintAuditSubsystem.h"
 #include "Curves/CurveFloat.h"
+#include "Engine/Blueprint.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
@@ -293,16 +294,39 @@ bool FFathomAuditChangeQueueTest::RunTest(const FString& Parameters)
 		int32 SourceChecks = 0;
 		const auto Exists = [&SourceChecks]() { ++SourceChecks; return true; };
 		const auto Absent = [&SourceChecks]() { ++SourceChecks; return false; };
-		TestTrue(TEXT("Not auditable: swept"), FExternalChangeQueue::ShouldSweepAudit(false, false, true, Exists));
-		TestTrue(TEXT("No registry assets: swept"), FExternalChangeQueue::ShouldSweepAudit(true, false, false, Exists));
-		TestTrue(TEXT("Source gone: swept"), FExternalChangeQueue::ShouldSweepAudit(true, false, true, Absent));
-		TestFalse(TEXT("Registered and on disk: kept"), FExternalChangeQueue::ShouldSweepAudit(true, false, true, Exists));
+		using FQ = FExternalChangeQueue;
+		TestTrue(TEXT("Not auditable: swept"), FQ::DecideSweep(false, false, true, Exists) == ESweepAction::Delete);
+		TestTrue(TEXT("Source gone: swept"), FQ::DecideSweep(true, false, true, Absent) == ESweepAction::Delete);
+		TestTrue(TEXT("Source gone, no registry assets: swept"), FQ::DecideSweep(true, false, false, Absent) == ESweepAction::Delete);
+		TestTrue(TEXT("On disk but not in the registry: requeued, never deleted"), FQ::DecideSweep(true, false, false, Exists) == ESweepAction::Requeue);
+		TestTrue(TEXT("Registered and on disk: kept"), FQ::DecideSweep(true, false, true, Exists) == ESweepAction::Keep);
 		SourceChecks = 0;
-		TestFalse(TEXT("Pending: kept, whatever else holds"), FExternalChangeQueue::ShouldSweepAudit(true, true, false, Absent));
-		TestFalse(TEXT("Pending even if not auditable"), FExternalChangeQueue::ShouldSweepAudit(false, true, false, Absent));
-		TestEqual(TEXT("A pending package is never statted"), SourceChecks, 0);
+		TestTrue(TEXT("Held: kept, whatever else holds"), FQ::DecideSweep(true, true, false, Absent) == ESweepAction::Keep);
+		TestTrue(TEXT("Held even if not auditable"), FQ::DecideSweep(false, true, false, Absent) == ESweepAction::Keep);
+		TestEqual(TEXT("A held package is never statted"), SourceChecks, 0);
 
-		// Mid-sync: Removed arrives while the re-added file is still in the gatherer.
+		// Held: pending changes and removals, and parked packages.
+		{
+			FExternalChangeQueue Held;
+			Held.SetWatching(true);
+			TestFalse(TEXT("Nothing held at first"), Held.IsHeldFromSweep(PkgA));
+			Held.OnPackageChanged(PkgA, 1.0);
+			TestTrue(TEXT("A pending change is held"), Held.IsHeldFromSweep(PkgA));
+			Held.TakeBatch();
+			Held.OnPackageRemoved(PkgA, /*bAuditExists*/ true, 2.0);
+			TestTrue(TEXT("A pending removal is held"), Held.IsHeldFromSweep(PkgA));
+			Held.TakeBatch();
+			for (int32 Attempt = 0; Attempt < FQ::MaxAttempts; ++Attempt)
+			{
+				Held.NoteRetry(PkgA, 3.0 + Attempt);
+				Held.TakeBatch();
+			}
+			TestTrue(TEXT("Parked"), Held.IsParked(PkgA) && !Held.HasPending());
+			TestTrue(TEXT("A parked package is held"), Held.IsHeldFromSweep(PkgA));
+		}
+
+		// A sync's events hold the sweep as a courtesy; DecideSweep keeps it
+		// safe when the registry lags in ways these checks cannot see.
 		FExternalChangeQueue Queue;
 		TestTrue(TEXT("A quiet, idle registry may be swept"), Queue.CanSweepNow(100.0, /*bRegistryGathering*/ false));
 		TestFalse(TEXT("Not while the registry gathers"), Queue.CanSweepNow(100.0, /*bRegistryGathering*/ true));
@@ -312,6 +336,38 @@ bool FFathomAuditChangeQueueTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("Not while a change is pending, however quiet"), Queue.CanSweepNow(1000.0, false));
 		Queue.TakeBatch();
 		TestTrue(TEXT("Once drained and quiet"), Queue.CanSweepNow(200.0 + Gap, false));
+
+		// The cap: a sweep owed long enough runs anyway.
+		Queue.NoteRegistryEvent(300.0);
+		TestFalse(TEXT("An owed sweep waits on a busy registry"), Queue.CanRunOwedSweep(300.5, 300.0, true));
+		TestTrue(TEXT("Until it has been owed for the cap"), Queue.CanRunOwedSweep(300.0 + FQ::SweepOwedCapSeconds, 300.0, true));
+	}
+
+	// The load guard from an event's FAssetData: a Blueprint with no generated
+	// class is seeded once, without a package read.
+	{
+		IAssetRegistry& AssetRegistry = IAssetRegistry::GetChecked();
+		const FString Name = FString::Printf(TEXT("SeedTest_%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits));
+		const FName Package(*(TEXT("/Temp/FathomTest/") + Name));
+		FAssetDataTagMap BrokenTags;
+		BrokenTags.Add(FBlueprintTags::GeneratedClassPath, TEXT("None"));
+		const FAssetData Broken(Package, FName(TEXT("/Temp/FathomTest")), FName(*Name),
+			FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("Blueprint")), BrokenTags);
+		FAssetDataTagMap GoodTags;
+		GoodTags.Add(FBlueprintTags::GeneratedClassPath, TEXT("/Temp/FathomTest/Good.Good_C"));
+		const FAssetData Good(FName(TEXT("/Temp/FathomTest/Good")), FName(TEXT("/Temp/FathomTest")), FName(TEXT("Good")),
+			FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("Blueprint")), GoodTags);
+
+		AddExpectedMessagePlain(TEXT("has no generated class"), ELogVerbosity::Error);
+		AddExpectedMessagePlain(TEXT("cannot be safely loaded"), ELogVerbosity::Warning);
+		const uint32 VersionBefore = FAuditLoadGuard::GetSkipSetVersion();
+		TestFalse(TEXT("A Blueprint with a generated class is not seeded"), FAuditLoadGuard::AddBrokenBlueprintSeed(AssetRegistry, Good));
+		TestTrue(TEXT("GeneratedClass None is seeded"), FAuditLoadGuard::AddBrokenBlueprintSeed(AssetRegistry, Broken));
+		TestTrue(TEXT("And is unloadable"), FAuditLoadGuard::IsUnloadable(Package.ToString()));
+		TestTrue(TEXT("The skip set moved"), FAuditLoadGuard::GetSkipSetVersion() != VersionBefore);
+		const uint32 VersionAfter = FAuditLoadGuard::GetSkipSetVersion();
+		TestFalse(TEXT("Seeded once"), FAuditLoadGuard::AddBrokenBlueprintSeed(AssetRegistry, Broken));
+		TestEqual(TEXT("A repeat leaves the skip set alone"), FAuditLoadGuard::GetSkipSetVersion(), VersionAfter);
 	}
 
 	// Fathom.Audit.WatchExternalChanges 0.
@@ -393,6 +449,7 @@ bool FFathomAuditIncrementalBatchTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Two auditable entries; the package outside the audited roots is left out"), Plan.Entries.Num(), 2);
 	TestTrue(TEXT("Nothing absent"), Plan.SourceAbsent.IsEmpty());
 	TestEqual(TEXT("Neither has an audit yet"), Plan.NumWithoutAudit, 2);
+	TestEqual(TEXT("New files are sweep-worthy"), Plan.SweepWorthy.Num(), 2);
 	const FStaleCheckEntry* ChangedEntry = Plan.Entries.FindByPredicate([&](const FStaleCheckEntry& E) { return E.PackageName == Changed.ToString(); });
 	if (!TestNotNull(TEXT("The changed package is planned"), ChangedEntry))
 	{
@@ -448,6 +505,7 @@ bool FFathomAuditIncrementalBatchTest::RunTest(const FString& Parameters)
 	Plan = PlanFrom(Queue.TakeBatch());
 	TestTrue(TEXT("A removed package whose file is back is re-checked"),
 		Plan.Entries.Num() == 1 && Plan.SourceAbsent.IsEmpty());
+	TestTrue(TEXT("A removal is sweep-worthy"), Plan.SweepWorthy.Num() == 1 && Plan.SweepWorthy.Contains(Changed));
 
 	// Removed for real: absent, so the audit goes. A file gone between the plan
 	// and the hash is reported missing.
@@ -456,6 +514,7 @@ bool FFathomAuditIncrementalBatchTest::RunTest(const FString& Parameters)
 	Queue.OnPackageRemoved(Changed, true, 20.0);
 	Plan = PlanFrom(Queue.TakeBatch());
 	TestTrue(TEXT("The source is absent"), Plan.SourceAbsent.Contains(Changed) && Plan.Entries.IsEmpty());
+	TestEqual(TEXT("Removed and absent counts once"), Plan.SweepWorthy.Num(), 1);
 	TestFalse(TEXT("SourceExists agrees"), StaleCheckWorker::SourceExists(Changed.ToString()));
 	{
 		const FStaleHashResult Result = Hash(Stale);

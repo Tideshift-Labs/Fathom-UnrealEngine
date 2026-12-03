@@ -31,6 +31,12 @@ struct FIncrementalPlan
 	/** Auditable packages planned as entries that have no audit yet: new files, such as the new side of a folder move. */
 	int32 NumWithoutAudit = 0;
 
+	/**
+	 * Packages that can leave orphans, once each: removals, absent sources,
+	 * and new files with no audit. Enough of them owe the orphan sweep.
+	 */
+	TSet<FName> SweepWorthy;
+
 	/** Auditable packages that exist only as a .umap. The stale check audits .uasset files only, so they are left to on-save. */
 	TArray<FName> MapOnly;
 };
