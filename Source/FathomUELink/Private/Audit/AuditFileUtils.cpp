@@ -1,6 +1,7 @@
 #include "Audit/AuditFileUtils.h"
 
 #include "Audit/AuditLoadGuard.h"
+#include "Audit/AuditWrite.h"
 #include "FathomUELinkModule.h"
 #include "Engine/Blueprint.h"
 #include "EdGraph/EdGraphPin.h"
@@ -12,6 +13,10 @@
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
 #include "Misc/SecureHash.h"
+#include "GenericPlatform/GenericPlatformFile.h"
+#include "HAL/FileManagerGeneric.h"
+
+#include <atomic>
 #include "UObject/TopLevelAssetPath.h"
 
 namespace
@@ -263,26 +268,109 @@ FString FAuditFileUtils::GetSourceFilePath(const FString& PackageName)
 	return FString();
 }
 
+TUniquePtr<FArchive> FAuditFileUtils::OpenSharedReader(const FString& Path)
+{
+	// The physical platform file, because wrappers do not override the flags
+	// overload and the base implementation rejects AllowDelete.
+	IPlatformFile& PlatformFile = IPlatformFile::GetPlatformPhysical();
+
+	TUniquePtr<IFileHandle> Handle;
+	FFileOpenResult Result = PlatformFile.OpenRead(*Path,
+		IPlatformFile::EOpenReadFlags::AllowWrite | IPlatformFile::EOpenReadFlags::AllowDelete);
+	if (Result.HasValue())
+	{
+		Handle = Result.StealValue();
+	}
+	else if (PlatformFile.FileExists(*Path))
+	{
+		// Possibly a platform without share-delete, possibly a transient error.
+		// A plain read still gets the hash; it just may block a sync meanwhile.
+		static std::atomic<bool> bLoggedFallback{false};
+		if (!bLoggedFallback.exchange(true))
+		{
+			UE_LOG(LogFathomUELink, Log, TEXT("Fathom: Shared read of %s failed (%s), falling back to a plain read. Logged once."),
+				*Path, *Result.GetError().GetMessage());
+		}
+		Handle.Reset(PlatformFile.OpenRead(*Path, true));
+	}
+
+	if (!Handle)
+	{
+		return nullptr;
+	}
+
+	// Silent: a file read mid-write or truncated is expected here, and callers
+	// check IsError and log in their own terms instead of an engine Error.
+	const int64 Size = Handle->Size();
+	return MakeUnique<FArchiveFileReaderGeneric>(Handle.Release(), *Path, Size, PLATFORM_FILE_READER_BUFFER_SIZE, FILEREAD_Silent);
+}
+
+FString FAuditFileUtils::ComputeArchiveHash(FArchive& Reader)
+{
+	const FMD5Hash Hash = FMD5Hash::HashFileFromArchive(&Reader);
+	return Hash.IsValid() && !Reader.IsError() ? LexToString(Hash) : FString();
+}
+
 FString FAuditFileUtils::ComputeFileHash(const FString& FilePath)
 {
-	const FMD5Hash Hash = FMD5Hash::HashFile(*FilePath);
-	if (Hash.IsValid())
+	if (TUniquePtr<FArchive> Reader = OpenSharedReader(FilePath))
 	{
-		return LexToString(Hash);
+		FString Hash = ComputeArchiveHash(*Reader);
+		if (!Hash.IsEmpty())
+		{
+			return Hash;
+		}
 	}
 	UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to compute hash for %s"), *FilePath);
 	return FString();
 }
 
+FString FAuditFileUtils::ReadStoredAuditHash(const FString& AuditContent)
+{
+	// Only a "Hash: " at the start of a line, so body text cannot match.
+	static const FString HashPrefix = TEXT("Hash: ");
+	static const FString LineHashPrefix = TEXT("\n") + HashPrefix;
+	int32 Pos = INDEX_NONE;
+	if (AuditContent.StartsWith(HashPrefix, ESearchCase::CaseSensitive))
+	{
+		Pos = HashPrefix.Len();
+	}
+	else
+	{
+		Pos = AuditContent.Find(LineHashPrefix, ESearchCase::CaseSensitive);
+		if (Pos == INDEX_NONE)
+		{
+			return FString();
+		}
+		Pos += LineHashPrefix.Len();
+	}
+	int32 EndPos = AuditContent.Find(TEXT("\n"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Pos);
+	if (EndPos == INDEX_NONE)
+	{
+		EndPos = AuditContent.Len();
+	}
+	return AuditContent.Mid(Pos, EndPos - Pos).TrimEnd();
+}
+
+FString FAuditFileUtils::ReadStoredAuditHashFromFile(const FString& AuditPath)
+{
+	// Shared, so an on-save replace of this audit is not blocked meanwhile.
+	TUniquePtr<FArchive> Reader = OpenSharedReader(AuditPath);
+	FString Content;
+	if (!Reader || !FFileHelper::LoadFileToString(Content, *Reader))
+	{
+		return FString();
+	}
+	return ReadStoredAuditHash(Content);
+}
+
 bool FAuditFileUtils::WriteAuditFile(const FString& Content, const FString& OutputPath)
 {
-	if (FFileHelper::SaveStringToFile(Content, *OutputPath))
+	if (AuditWrite::WriteAtomic(Content, OutputPath))
 	{
 		UE_LOG(LogFathomUELink, Verbose, TEXT("Fathom: Audit saved to %s"), *OutputPath);
 		return true;
 	}
-
-	UE_LOG(LogFathomUELink, Error, TEXT("Fathom: Failed to write %s"), *OutputPath);
 	return false;
 }
 
@@ -318,7 +406,7 @@ void FAuditFileUtils::WriteAuditManifest()
 	const FString ManifestPath = FPaths::ConvertRelativePathToFull(
 		FPaths::ProjectDir() / TEXT("Saved") / TEXT("Fathom") / TEXT("audit-manifest.json"));
 
-	if (FFileHelper::SaveStringToFile(Json, *ManifestPath))
+	if (AuditWrite::WriteAtomic(Json, ManifestPath))
 	{
 		UE_LOG(LogFathomUELink, Display, TEXT("Fathom: Wrote audit manifest to %s"), *ManifestPath);
 	}

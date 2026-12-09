@@ -21,11 +21,11 @@ namespace
 			FPCGGraphAuditData Data = FPCGGraphAuditor::GatherData(Graph);
 
 			FAuditWriteTask Task;
-			Task.PackageName = Data.PackageName;
-			Task.Execute = [MovedData = MoveTemp(Data)]()
+			Task.PackageName = FName(*Data.PackageName);
+			Task.OutputPath = Data.OutputPath;
+			Task.Serialize = [MovedData = MoveTemp(Data)]()
 			{
-				const FString Markdown = FPCGGraphAuditor::SerializeToMarkdown(MovedData);
-				FAuditFileUtils::WriteAuditFile(Markdown, MovedData.OutputPath);
+				return FPCGGraphAuditor::SerializeToMarkdown(MovedData);
 			};
 			return Task;
 		}
@@ -35,11 +35,11 @@ namespace
 			FPCGGraphInstanceAuditData Data = FPCGGraphAuditor::GatherInstanceData(Instance);
 
 			FAuditWriteTask Task;
-			Task.PackageName = Data.PackageName;
-			Task.Execute = [MovedData = MoveTemp(Data)]()
+			Task.PackageName = FName(*Data.PackageName);
+			Task.OutputPath = Data.OutputPath;
+			Task.Serialize = [MovedData = MoveTemp(Data)]()
 			{
-				const FString Markdown = FPCGGraphAuditor::SerializeInstanceToMarkdown(MovedData);
-				FAuditFileUtils::WriteAuditFile(Markdown, MovedData.OutputPath);
+				return FPCGGraphAuditor::SerializeInstanceToMarkdown(MovedData);
 			};
 			return Task;
 		}
@@ -72,6 +72,13 @@ namespace
 			AssetRegistry.GetAssetsByClass(PCGClass->GetClassPathName(), ClassAssets, false);
 			OutAssets.Append(MoveTemp(ClassAssets));
 		}
+	}
+
+	/** Exact classes, matching GetAllPCGAssets, so a subclass is not audited by one path and skipped by the other. */
+	bool IsAuditedPCGClass(const FTopLevelAssetPath& ClassPath)
+	{
+		return ClassPath == UPCGGraph::StaticClass()->GetClassPathName()
+			|| ClassPath == UPCGGraphInstance::StaticClass()->GetClassPathName();
 	}
 }
 
@@ -136,45 +143,21 @@ void FFathomUELinkPCGModule::StartupModule()
 		return MakePCGWriteTask(Object);
 	};
 
-	// --- BuildStaleCheckList: add PCG entries to stale check ---
-	Ext.BuildStaleCheckList = [](IAssetRegistry& AssetRegistry, TArray<FStaleCheckEntry>& OutEntries)
+	// --- GatherStaleCheckCandidates: PCG assets for the stale check ---
+	Ext.GatherStaleCheckCandidates = [](IAssetRegistry& AssetRegistry, TArray<FAssetData>& OutCandidates)
 	{
-		TArray<FAssetData> AllPCGAssets;
-		GetAllPCGAssets(AssetRegistry, AllPCGAssets);
-
-		for (const FAssetData& Asset : AllPCGAssets)
-		{
-			const FString PackageName = Asset.PackageName.ToString();
-			if (!PackageName.StartsWith(TEXT("/Game/")))
-			{
-				continue;
-			}
-
-			FStaleCheckEntry Entry;
-			Entry.PackageName = PackageName;
-			Entry.SourcePath = FAuditFileUtils::GetSourceFilePath(PackageName);
-			Entry.AuditPath = FAuditFileUtils::GetAuditOutputPath(PackageName);
-			Entry.AssetType = EAuditAssetType::PCG;
-			OutEntries.Add(MoveTemp(Entry));
-		}
+		GetAllPCGAssets(AssetRegistry, OutCandidates);
 	};
 
-	// --- ReAuditStaleEntry: re-audit a stale PCG asset ---
-	Ext.ReAuditStaleEntry = [](const FStaleCheckEntry& StaleEntry) -> TOptional<FAuditWriteTask>
+	// --- MakeStaleCheckEntry: classify a PCG asset for the stale check ---
+	Ext.MakeStaleCheckEntry = [](const FAssetData& Asset, FStaleCheckEntry& OutEntry) -> bool
 	{
-		if (StaleEntry.AssetType != EAuditAssetType::PCG)
+		if (!IsAuditedPCGClass(Asset.AssetClassPath) || !Asset.PackageName.ToString().StartsWith(TEXT("/Game/")))
 		{
-			return {};
+			return false;
 		}
-
-		UObject* Loaded = FAuditLoadGuard::TryLoadAuditableAsset(StaleEntry.PackageName);
-		if (!Loaded)
-		{
-			UE_LOG(LogFathomUELink, Warning, TEXT("Fathom: Failed to load PCG asset %s for re-audit"), *StaleEntry.PackageName);
-			return {};
-		}
-
-		return MakePCGWriteTask(Loaded);
+		OutEntry = FStaleCheckEntry::FromAsset(Asset, EAuditAssetType::PCG);
+		return true;
 	};
 
 	// --- IsHandledAsset: asset type check for delete/rename ---
@@ -183,6 +166,9 @@ void FFathomUELinkPCGModule::StartupModule()
 		return AssetData.IsInstanceOf(UPCGGraph::StaticClass())
 			|| AssetData.IsInstanceOf(UPCGGraphInstance::StaticClass());
 	};
+
+	// Instances copy their parent graph's parameters on load.
+	Ext.WitnessClasses = { UPCGGraphInterface::StaticClass() };
 
 	FAuditExtensionRegistry::Get().RegisterExtension(MoveTemp(Ext));
 }
